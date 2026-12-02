@@ -13,7 +13,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '0.5'
+          cpus: '0.2'
           memory: '256M'  # uses ~76 MB
     build: .
     container_name: hyperliquid-paper-bot
