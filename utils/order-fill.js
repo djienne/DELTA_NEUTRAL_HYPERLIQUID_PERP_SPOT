@@ -7,128 +7,33 @@ export class UnknownOrderOutcomeError extends Error {
   }
 }
 
-export class OrderNotFilledError extends Error {
-  constructor(message, outcome = null) {
-    super(message);
-    this.name = 'OrderNotFilledError';
-    this.outcome = outcome;
-  }
-}
+const orderStatus = result => result?.response?.data?.statuses?.[0] ?? {};
 
-export class PartialFillError extends Error {
-  constructor(message, outcome = null) {
-    super(message);
-    this.name = 'PartialFillError';
-    this.outcome = outcome;
-  }
-}
+export const getFilledStatus = result => orderStatus(result).filled ?? null;
 
-export function getOrderStatus(result) {
-  return result?.response?.data?.statuses?.[0] || {};
-}
-
-export function getFilledStatus(result) {
-  return getOrderStatus(result).filled || null;
-}
-
-export function getOrderError(result) {
-  return getOrderStatus(result).error || null;
-}
-
-export function getFilledSize(result) {
-  const filled = getFilledStatus(result);
-  const size = parseFloat(filled?.totalSz || '0');
-  return Number.isFinite(size) ? size : 0;
-}
-
-export function getFilledPrice(result, fallbackPrice = 0) {
-  const filled = getFilledStatus(result);
-  const price = parseFloat(filled?.avgPx || fallbackPrice);
-  return Number.isFinite(price) ? price : fallbackPrice;
-}
-
-export function normalizeOrderOutcome(input, options = {}) {
-  const {
-    requestedSize = null,
-    minFillRatio = 0.999,
-    fallbackPrice = 0,
-    context = {}
-  } = options;
-
+/**
+ * One view of an order, from a Promise.allSettled entry or a plain reply. rejected: the request itself threw (its
+ * outcome may be unknown, only the chain can tell). A complete fill is at least minFillRatio of requestedSize.
+ */
+export function normalizeOrderOutcome(input, { requestedSize, minFillRatio = 0.999 }) {
   if (input?.status === 'rejected') {
-    const reason = input.reason;
-    const unknown = reason?.isUnknownOrderOutcome === true;
-    return {
-      result: null,
-      status: unknown ? 'unknown' : 'rejected',
-      rejected: true,
-      unknown,
-      filled: null,
-      fillSize: 0,
-      fillPrice: null,
-      oid: null,
-      error: reason?.message || String(reason),
-      context: { ...context, ...(reason?.context || {}) },
-      isCompleteFill: false
-    };
+    return { result: null, rejected: true, filled: null, fillSize: 0, fillPrice: null, isCompleteFill: false,
+      error: input.reason?.message || String(input.reason) };
   }
-
   const result = input?.status === 'fulfilled' ? input.value : input;
-  const status = getOrderStatus(result);
-  const filled = status.filled || null;
-  const fillSize = getFilledSize(result);
-  const fillPrice = filled ? getFilledPrice(result, fallbackPrice) : null;
-  const requested = Number(requestedSize);
-  const hasRequestedSize = Number.isFinite(requested) && requested > 0;
-  const isCompleteFill = Boolean(filled) &&
-    (!hasRequestedSize || fillSize >= requested * minFillRatio);
-
-  return {
-    result,
-    status: filled ? (isCompleteFill ? 'filled' : 'partial') : 'not_filled',
-    rejected: false,
-    unknown: result?.unknown === true || result?.isUnknownOrderOutcome === true,
-    filled,
-    fillSize,
-    fillPrice,
-    oid: filled?.oid || null,
-    error: getOrderError(result),
-    context,
-    isCompleteFill
-  };
+  const filled = getFilledStatus(result);
+  const fillSize = parseFloat(filled?.totalSz) || 0;
+  return { result, rejected: false, filled, fillSize, fillPrice: filled ? parseFloat(filled.avgPx) : null,
+    isCompleteFill: Boolean(filled) && fillSize >= requestedSize * minFillRatio, error: orderStatus(result).error ?? null };
 }
 
-export function assertCompleteFill(result, requestedSize, options = {}) {
-  const minFillRatio = options.minFillRatio ?? 0.999;
-  const outcome = normalizeOrderOutcome(result, {
-    requestedSize,
-    minFillRatio,
-    fallbackPrice: options.fallbackPrice,
-    context: options.context
-  });
-
-  if (outcome.unknown) {
-    throw new UnknownOrderOutcomeError(
-      options.unknownMessage || 'Order outcome is unknown; reconcile on-chain before retrying',
-      outcome.context
-    );
-  }
-
-  if (!outcome.filled) {
-    throw new OrderNotFilledError(
-      options.notFilledMessage || outcome.error || 'Order was not filled',
-      outcome
-    );
-  }
-
+/** The outcome of a reply that must be a complete fill; throws otherwise. */
+export function assertCompleteFill(result, requestedSize, minFillRatio) {
+  const outcome = normalizeOrderOutcome(result, { requestedSize, minFillRatio });
+  if (!outcome.filled) throw new Error(outcome.error || 'Order was not filled');
   if (!outcome.isCompleteFill) {
-    throw new PartialFillError(
-      options.partialMessage ||
-        `Order filled ${outcome.fillSize}/${requestedSize}, below ${(minFillRatio * 100).toFixed(2)}% threshold`,
-      outcome
-    );
+    throw new Error(`Order filled ${outcome.fillSize}/${requestedSize}, below ${(minFillRatio * 100).toFixed(2)}% threshold`);
   }
-
   return outcome;
 }
 

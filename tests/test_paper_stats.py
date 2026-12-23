@@ -1,4 +1,4 @@
-"""Small CLI regression for pending operator transfers and unknown recovered position times."""
+"""Small CLI regression for a pending operator transfer and unknown recovered position times."""
 import json
 import subprocess
 import sys
@@ -10,9 +10,7 @@ with tempfile.TemporaryDirectory(prefix='hl-stats-check-') as folder:
     events = [
         {'t': 1790524800000, 'type': 'start', 'perpUSDC': 440, 'spotUSDC': 560},
         {'t': 1790525700000, 'type': 'equity', 'equity': 1000, 'positions': {}, 'tokens': {},
-         'transit': 0, 'pendingOperatorTransfer': True},
-        {'t': 1790526600000, 'type': 'equity', 'equity': 1000, 'positions': {}, 'tokens': {},
-         'transit': 60}  # legacy snapshots have no pendingOperatorTransfer field
+         'pendingOperatorTransfer': True}
     ]
     (d / 'events.jsonl').write_text('\n'.join(map(json.dumps, events)), encoding='utf8')
     (d / 'bot-state.json').write_text(json.dumps({
@@ -25,4 +23,4 @@ with tempfile.TemporaryDirectory(prefix='hl-stats-check-') as folder:
     assert 'BTC, held unknown' in run.stdout, run.stdout
     assert 'unavailable bot PnL: 1' in run.stdout, run.stdout
     assert '+0.0000' in run.stdout, run.stdout
-    print('Paper statistics: delayed and legacy transfers, unknown times and unavailable PnL passed.')
+    print('Paper statistics: pending transfers, unknown times and unavailable PnL passed.')

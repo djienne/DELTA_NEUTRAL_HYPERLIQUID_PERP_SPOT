@@ -1,406 +1,159 @@
-import { spotToPerp } from './symbols.js';
-import { getBidAskSpreads } from './spread.js';
-import { getPerpSpotSpreads } from './arbitrage.js';
+/**
+ * Opportunity selection: market data -> entry filters (bid-ask spread, PERP-SPOT basis, 24h volume, 7-day average
+ * funding, affordable minimum order) -> ranking by 7-day average funding.
+ */
+import { perpToSpot } from './symbols.js';
+import { getBidAskSpreads, getPerpSpotSpreads } from './spread.js';
 import { get24HourVolumes } from './volume.js';
 import { getFundingRatesWithHistory } from './funding.js';
-import { getMaxBidAskSpreadPercent } from './risk.js';
+import { getMaxBidAskSpreadPercent, getOrderSizeLimits } from './risk.js';
 
-function isFiniteNumber(value) {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-/**
- * Opportunity Selection Utilities
- *
- * Filter and rank trading opportunities based on multiple criteria:
- * - Bid-ask spreads
- * - PERP-SPOT spreads
- * - 24-hour volume
- * - 7-day average funding rate (drives filtering and ranking)
- */
-
-/**
- * Get all market data for opportunity analysis
- * @param {HyperliquidConnector} hyperliquid - Hyperliquid connector
- * @param {string[]} symbols - Array of symbols to analyze
- * @param {Object} config - Configuration object
- * @param {Object} options - Options
- * @returns {Promise<Object>} Combined market data
- */
-export async function getMarketData(hyperliquid, symbols, config, options = {}) {
-  const { verbose = false } = options;
-
-  if (verbose) {
-    console.log('[Market Data] Fetching comprehensive market data...');
-  }
-
+async function getMarketData(hyperliquid, symbols, config) {
   // One metaAndAssetCtxs serves current funding and perp volume; the rest is fetched in parallel
   const metaAndAssetCtxs = await hyperliquid.infoRequest({ type: 'metaAndAssetCtxs' }, 20);
-  const [bidAskSpreads, perpSpotSpreads, volumes, fundingRatesHistory] = await Promise.all([
-    getBidAskSpreads(hyperliquid, symbols, { config, verbose: false }),
-    getPerpSpotSpreads(hyperliquid, symbols, { config, verbose: false }),
+  const [bidAskSpreads, perpSpotSpreads, volumes, fundingRates] = await Promise.all([
+    getBidAskSpreads(hyperliquid, symbols, config),
+    getPerpSpotSpreads(hyperliquid, symbols),
     get24HourVolumes(hyperliquid, symbols, metaAndAssetCtxs),
     getFundingRatesWithHistory(hyperliquid, symbols, metaAndAssetCtxs)
   ]);
-
-  if (verbose) {
-    console.log(`[Market Data] ✅ Fetched data for ${symbols.length} symbols`);
-  }
-
-  return {
-    bidAskSpreads,
-    perpSpotSpreads,
-    volumes,
-    fundingRates: fundingRatesHistory
-  };
+  return { bidAskSpreads, perpSpotSpreads, volumes, fundingRates };
 }
 
 /**
- * Filter opportunities based on quality criteria
- * @param {Object} marketData - Market data from getMarketData
- * @param {Object} thresholds - Threshold configuration
- * @returns {Object} Filtered opportunities
+ * Entry filters. A pair with any missing or non-finite number is rejected (missingData), never counted as 0.
+ * canAfford(symbol): whether the account can open the pair at its minimum order size.
+ * @returns {{opportunities: Object[], rejected: Object<string, Object[]>}} rejected: one list per reason
  */
-export function filterOpportunities(marketData, thresholds) {
-  const {
-    maxPerpSpotSpreadPercent = 0.5,
-    minVolumeUSDC = 75000000,
-    minFundingRatePercent = 5
-  } = thresholds;
+export function filterOpportunities(marketData, thresholds, canAfford = () => true) {
+  const { maxPerpSpotSpreadPercent = 0.5, minVolumeUSDC = 75000000, minFundingRatePercent = 5 } = thresholds;
   const maxBidAskSpreadPercent = getMaxBidAskSpreadPercent(thresholds);
+  const opportunities = [];
+  const rejected = { bidAskSpread: [], perpSpotSpread: [], volume: [], funding: [], capital: [], missingData: [] };
 
-  // Create maps for easy lookup
-  // For bidAskSpreads, group perp and spot together by PERP symbol
-  const bidAskMap = new Map();
-  for (const spread of marketData.bidAskSpreads) {
-    const perpSymbol = spread.isSpot ? spotToPerp(spread.symbol) : spread.symbol;
+  for (const funding of marketData.fundingRates) {
+    const { symbol } = funding;
+    const spotSymbol = perpToSpot(symbol);
+    const perpBook = marketData.bidAskSpreads.find(s => !s.isSpot && s.symbol === symbol);
+    const spotBook = marketData.bidAskSpreads.find(s => s.isSpot && s.symbol === spotSymbol);
+    const basis = marketData.perpSpotSpreads.find(s => s.perpSymbol === symbol);
+    const volume = marketData.volumes.find(v => v.perpSymbol === symbol);
 
-    if (!bidAskMap.has(perpSymbol)) {
-      bidAskMap.set(perpSymbol, {
-        symbol: perpSymbol,
-        perpSpreadPercent: null,
-        spotSpreadPercent: null,
-        perpMid: null,
-        spotMid: null,
-        errors: []
-      });
-    }
-
-    const entry = bidAskMap.get(perpSymbol);
-    if (spread.error) {
-      entry.errors.push(`${spread.isSpot ? 'SPOT' : 'PERP'}: ${spread.error}`);
-    }
-    if (spread.isSpot) {
-      entry.spotSpreadPercent = spread.spreadPercent;
-      entry.spotMid = spread.mid;
-    } else {
-      entry.perpSpreadPercent = spread.spreadPercent;
-      entry.perpMid = spread.mid;
-    }
-  }
-
-  const perpSpotMap = new Map(marketData.perpSpotSpreads.map(s => [s.perpSymbol, s]));
-  const volumeMap = new Map(marketData.volumes.map(v => [v.perpSymbol, v]));
-  const fundingMap = new Map(marketData.fundingRates.map(f => [f.symbol, f]));
-
-  const results = [];
-  const rejected = {
-    bidAskSpread: [],
-    perpSpotSpread: [],
-    volume: [],
-    funding: [],
-    missingData: []
-  };
-
-  // Iterate over funding symbols (PERP symbols are the canonical list)
-  // Don't use allSymbols from all maps as that creates duplicates
-  const symbols = Array.from(fundingMap.keys());
-
-  for (const symbol of symbols) {
-    const bidAsk = bidAskMap.get(symbol);
-    const perpSpot = perpSpotMap.get(symbol);
-    const volume = volumeMap.get(symbol);
-    const funding = fundingMap.get(symbol);
-
-    // Check if all data is available
-    if (!bidAsk || !perpSpot || !volume || !funding) {
-      const missing = [
-        !bidAsk && 'bidAsk',
-        !perpSpot && 'perpSpot',
-        !volume && 'volume',
-        !funding && 'funding'
-      ].filter(Boolean);
-
-      rejected.missingData.push({
-        symbol,
-        missing: missing
-      });
-
-      console.log(`[Opportunity] Missing data for ${symbol}:`, missing.join(', '));
+    const required = {
+      perpSpread: perpBook?.spreadPercent, spotSpread: spotBook?.spreadPercent, perpMid: perpBook?.mid, spotMid: spotBook?.mid,
+      perpSpotSpread: basis?.spreadPercent, perpVolume: volume?.perpVolUSDC, spotVolume: volume?.spotVolUSDC
+    };
+    const missing = Object.keys(required).filter(key => !Number.isFinite(required[key]));
+    const errors = [perpBook?.error, spotBook?.error, basis?.error, funding.error, funding.historyError].filter(Boolean);
+    if (missing.length || errors.length) {
+      rejected.missingData.push({ symbol, missing, errors });
       continue;
     }
 
-    // Check errors
-    if (bidAsk.errors?.length > 0 || bidAsk.error || perpSpot.error || volume.error || funding.error || funding.historyError) {
-      rejected.missingData.push({
-        symbol,
-        errors: [
-          ...(bidAsk.errors || []),
-          bidAsk.error,
-          perpSpot.error,
-          volume.error,
-          funding.error,
-          funding.historyError
-        ].filter(Boolean)
-      });
+    const maxBidAskSpread = Math.max(required.perpSpread, required.spotSpread);
+    if (maxBidAskSpread > maxBidAskSpreadPercent) {
+      rejected.bidAskSpread.push({ symbol, perpSpread: required.perpSpread, spotSpread: required.spotSpread, threshold: maxBidAskSpreadPercent });
       continue;
     }
 
-    // Filter by bid-ask spread (both PERP and SPOT must be acceptable)
-    const perpBidAskPct = bidAsk.perpSpreadPercent;
-    const spotBidAskPct = bidAsk.spotSpreadPercent;
-
-    if (!isFiniteNumber(perpBidAskPct) || !isFiniteNumber(spotBidAskPct) ||
-        !isFiniteNumber(bidAsk.perpMid) || !isFiniteNumber(bidAsk.spotMid)) {
-      rejected.missingData.push({
-        symbol,
-        missing: [
-          !isFiniteNumber(perpBidAskPct) && 'perpSpread',
-          !isFiniteNumber(spotBidAskPct) && 'spotSpread',
-          !isFiniteNumber(bidAsk.perpMid) && 'perpMid',
-          !isFiniteNumber(bidAsk.spotMid) && 'spotMid'
-        ].filter(Boolean)
-      });
+    const perpSpotSpreadAbs = Math.abs(required.perpSpotSpread);
+    if (perpSpotSpreadAbs > maxPerpSpotSpreadPercent) {
+      rejected.perpSpotSpread.push({ symbol, spread: perpSpotSpreadAbs, threshold: maxPerpSpotSpreadPercent });
       continue;
     }
 
-    const maxBidAskPct = Math.max(perpBidAskPct, spotBidAskPct);
-
-    if (maxBidAskPct > maxBidAskSpreadPercent) {
-      rejected.bidAskSpread.push({
-        symbol,
-        perpSpread: perpBidAskPct,
-        spotSpread: spotBidAskPct,
-        max: maxBidAskPct,
-        threshold: maxBidAskSpreadPercent
-      });
-      continue;
-    }
-
-    // Filter by PERP-SPOT spread
-    const perpSpotSpreadPct = Math.abs(perpSpot.spreadPercent);
-
-    if (!isFiniteNumber(perpSpotSpreadPct) ||
-        !isFiniteNumber(perpSpot.perpMid) ||
-        !isFiniteNumber(perpSpot.spotMid)) {
-      rejected.missingData.push({
-        symbol,
-        missing: [
-          !isFiniteNumber(perpSpotSpreadPct) && 'perpSpotSpread',
-          !isFiniteNumber(perpSpot.perpMid) && 'perpSpotPerpMid',
-          !isFiniteNumber(perpSpot.spotMid) && 'perpSpotSpotMid'
-        ].filter(Boolean)
-      });
-      continue;
-    }
-
-    if (perpSpotSpreadPct > maxPerpSpotSpreadPercent) {
-      rejected.perpSpotSpread.push({
-        symbol,
-        spread: perpSpotSpreadPct,
-        threshold: maxPerpSpotSpreadPercent
-      });
-      continue;
-    }
-
-    // Filter by volume (combined PERP + SPOT)
-    const totalVolumeUSDC = volume.perpVolUSDC + volume.spotVolUSDC;
-
-    if (!isFiniteNumber(volume.perpVolUSDC) ||
-        !isFiniteNumber(volume.spotVolUSDC) ||
-        !isFiniteNumber(totalVolumeUSDC)) {
-      rejected.missingData.push({
-        symbol,
-        missing: [
-          !isFiniteNumber(volume.perpVolUSDC) && 'perpVolume',
-          !isFiniteNumber(volume.spotVolUSDC) && 'spotVolume'
-        ].filter(Boolean)
-      });
-      continue;
-    }
-
+    const totalVolumeUSDC = required.perpVolume + required.spotVolume;
     if (totalVolumeUSDC < minVolumeUSDC) {
-      rejected.volume.push({
-        symbol,
-        volume: totalVolumeUSDC,
-        threshold: minVolumeUSDC
-      });
+      rejected.volume.push({ symbol, volume: totalVolumeUSDC, threshold: minVolumeUSDC });
       continue;
     }
 
     // Decisions use the trailing 7-day average. It predicts the next 14 days far better than the
     // one-hour predicted rate (corr 0.53 vs 0.23 on 2y of data; see tests/check-switch-calibration.js).
     const avgFundingRate = funding.history?.count === 168 ? funding.history.avg?.annualized : null;
-
-    if (!isFiniteNumber(avgFundingRate)) {
+    if (!Number.isFinite(avgFundingRate)) {
       rejected.funding.push({ symbol, avgFunding: null, threshold: minFundingRatePercent, error: 'non-finite funding' });
       continue;
     }
-
-    if (avgFundingRate * 100 < minFundingRatePercent) {
-      rejected.funding.push({ symbol, avgFunding: avgFundingRate * 100, threshold: minFundingRatePercent });
+    const avgFundingPercent = avgFundingRate * 100;
+    if (avgFundingPercent < minFundingRatePercent) {
+      rejected.funding.push({ symbol, avgFunding: avgFundingPercent, threshold: minFundingRatePercent });
       continue;
     }
 
-    // Passed all filters!
-    results.push({
-      symbol,
-      bidAsk,
-      perpSpot,
-      volume,
-      funding,
-      avgFundingRate: avgFundingRate,
-      avgFundingPercent: avgFundingRate * 100,
-      totalVolumeUSDC: totalVolumeUSDC,
-      maxBidAskSpread: maxBidAskPct,
-      perpSpotSpreadAbs: perpSpotSpreadPct
+    if (!canAfford(symbol)) {
+      rejected.capital.push({ symbol });
+      continue;
+    }
+
+    opportunities.push({
+      symbol, funding, avgFundingRate, avgFundingPercent, totalVolumeUSDC, maxBidAskSpread, perpSpotSpreadAbs,
+      bidAsk: { perpSpreadPercent: required.perpSpread, spotSpreadPercent: required.spotSpread }  // read by switchEdge
     });
   }
-
-  return {
-    opportunities: results,
-    rejected: rejected,
-    stats: {
-      total: symbols.length,
-      passed: results.length,
-      rejected: symbols.length - results.length,
-      rejectionReasons: {
-        bidAskSpread: rejected.bidAskSpread.length,
-        perpSpotSpread: rejected.perpSpotSpread.length,
-        volume: rejected.volume.length,
-        funding: rejected.funding.length,
-        missingData: rejected.missingData.length
-      }
-    }
-  };
+  return { opportunities, rejected };
 }
 
 /**
- * Rank opportunities by 7-day average funding (highest first).
- * Ties are common (many coins sit at the 10.95% APY baseline), so ties go to the more liquid pair.
- * @param {Object[]} opportunities - Array of opportunities
- * @returns {Object[]} Sorted opportunities
+ * Rank by 7-day average funding, highest first. Ties are common (many coins sit at the 10.95% APY baseline), so they go
+ * to the more liquid pair.
  */
 export function rankOpportunities(opportunities) {
   return opportunities.sort((a, b) => {
     const fundingDiff = b.avgFundingRate - a.avgFundingRate;
-    if (Math.abs(fundingDiff) > 0.0001) {
-      return fundingDiff;
-    }
-    return b.totalVolumeUSDC - a.totalVolumeUSDC;
+    return Math.abs(fundingDiff) > 0.0001 ? fundingDiff : b.totalVolumeUSDC - a.totalVolumeUSDC;
   });
 }
 
-/**
- * Select best opportunity
- * @param {Object[]} opportunities - Array of ranked opportunities
- * @returns {Object|null} Best opportunity or null if none available
- */
-export function selectBestOpportunity(opportunities) {
-  if (!opportunities || opportunities.length === 0) {
-    return null;
+const REJECTION_LABELS = {
+  bidAskSpread: 'Bid-Ask Spread', perpSpotSpread: 'PERP-SPOT Spread', volume: 'Volume', funding: 'Funding Rate', capital: 'Minimum Order Size', missingData: 'Missing Data'
+};
+
+function formatOpportunityReport(rejected, ranked) {
+  const reasons = Object.entries(rejected).filter(([, list]) => list.length);
+  const rejectedCount = reasons.reduce((sum, [, list]) => sum + list.length, 0);
+  const lines = [
+    'Opportunity Analysis:',
+    `  Total Symbols Analyzed: ${ranked.length + rejectedCount}`,
+    `  Passed Filters: ${ranked.length}`,
+    `  Rejected: ${rejectedCount}`,
+    ''
+  ];
+  if (reasons.length) {
+    lines.push('Rejection Reasons:', ...reasons.map(([key, list]) =>
+      `  ❌ ${REJECTION_LABELS[key]}: ${list.length} (${list.map(r => r.symbol).join(', ')})`), '');
   }
+  if (!ranked.length) return [...lines, '⚠️  No valid opportunities found!'].join('\n');
 
-  return opportunities[0];
-}
-
-/**
- * Format opportunity report
- * @param {Object} filterResult - Result from filterOpportunities
- * @param {Object[]} rankedOpportunities - Ranked opportunities
- * @returns {string} Formatted report
- */
-export function formatOpportunityReport(filterResult, rankedOpportunities) {
-  const lines = [];
-
-  lines.push('Opportunity Analysis:');
-  lines.push(`  Total Symbols Analyzed: ${filterResult.stats.total}`);
-  lines.push(`  Passed Filters: ${filterResult.stats.passed}`);
-  lines.push(`  Rejected: ${filterResult.stats.rejected}`);
-  lines.push('');
-
-  if (filterResult.stats.rejected > 0) {
-    lines.push('Rejection Reasons:');
-    if (filterResult.stats.rejectionReasons.bidAskSpread > 0) {
-      lines.push(`  ❌ Bid-Ask Spread: ${filterResult.stats.rejectionReasons.bidAskSpread}`);
-    }
-    if (filterResult.stats.rejectionReasons.perpSpotSpread > 0) {
-      lines.push(`  ❌ PERP-SPOT Spread: ${filterResult.stats.rejectionReasons.perpSpotSpread}`);
-    }
-    if (filterResult.stats.rejectionReasons.volume > 0) {
-      lines.push(`  ❌ Volume: ${filterResult.stats.rejectionReasons.volume}`);
-    }
-    if (filterResult.stats.rejectionReasons.funding > 0) {
-      lines.push(`  ❌ Funding Rate: ${filterResult.stats.rejectionReasons.funding}`);
-    }
-    if (filterResult.stats.rejectionReasons.missingData > 0) {
-      lines.push(`  ❌ Missing Data: ${filterResult.stats.rejectionReasons.missingData}`);
-    }
-    lines.push('');
-  }
-
-  if (rankedOpportunities.length === 0) {
-    lines.push('⚠️  No valid opportunities found!');
-    return lines.join('\n');
-  }
-
-  lines.push(`Top ${Math.min(3, rankedOpportunities.length)} Opportunities (ranked by 7d avg funding):`);
-  lines.push('');
-
-  for (let i = 0; i < Math.min(3, rankedOpportunities.length); i++) {
-    const opp = rankedOpportunities[i];
-    const rank = i + 1;
-
-    lines.push(`${rank}. ${opp.symbol}:`);
-    lines.push(`   7d Avg Funding: ${(opp.avgFundingPercent).toFixed(2)}% APY`);
-    lines.push(`   Current Funding: ${(opp.funding.annualizedRate * 100).toFixed(2)}% APY`);
-    lines.push(`   Volume: $${(opp.totalVolumeUSDC / 1e6).toFixed(1)}M`);
-    lines.push(`   Max Bid-Ask: ${(opp.maxBidAskSpread).toFixed(3)}%`);
-    lines.push(`   PERP-SPOT Spread: ${(opp.perpSpotSpreadAbs).toFixed(3)}%`);
-    lines.push('');
-  }
-
+  const top = ranked.slice(0, 3);
+  lines.push(`Top ${top.length} Opportunities (ranked by 7d avg funding):`, '');
+  top.forEach((opp, i) => lines.push(
+    `${i + 1}. ${opp.symbol}:`,
+    `   7d Avg Funding: ${opp.avgFundingPercent.toFixed(2)}% APY`,
+    `   Current Funding: ${(opp.funding.annualizedRate * 100).toFixed(2)}% APY`,
+    `   Volume: $${(opp.totalVolumeUSDC / 1e6).toFixed(1)}M`,
+    `   Max Bid-Ask: ${opp.maxBidAskSpread.toFixed(3)}%`,
+    `   PERP-SPOT Spread: ${opp.perpSpotSpreadAbs.toFixed(3)}%`,
+    ''
+  ));
   return lines.join('\n');
 }
 
 /**
- * Find and rank best opportunities
- * @param {HyperliquidConnector} hyperliquid - Hyperliquid connector
- * @param {string[]} symbols - Symbols to analyze
- * @param {Object} config - Configuration
- * @param {Object} options - Options
- * @returns {Promise<Object>} Analysis result
+ * Market scan of `symbols`: filters, ranking, `best` (null if none passes) and the printable report.
+ * capitalPerLeg (USD): what one leg of a new position could use. A pair whose minimum order is larger is never `best`,
+ * so the bot cannot sit flat on it, or close a good position for one it cannot open.
  */
-export async function findBestOpportunities(hyperliquid, symbols, config, options = {}) {
-  const { verbose = false } = options;
-
-  // Get market data
-  const marketData = await getMarketData(hyperliquid, symbols, config, { verbose });
-
-  // Filter opportunities
-  const filterResult = filterOpportunities(marketData, config.thresholds);
-
-  // Rank opportunities
-  const rankedOpportunities = rankOpportunities(filterResult.opportunities);
-
-  // Select best
-  const best = selectBestOpportunity(rankedOpportunities);
-
+export async function findBestOpportunities(hyperliquid, symbols, config, capitalPerLeg = Infinity) {
+  const marketData = await getMarketData(hyperliquid, symbols, config);
+  const { opportunities, rejected } = filterOpportunities(marketData, config.thresholds, symbol => {
+    const { min, max } = getOrderSizeLimits(config, symbol);
+    return Math.min(capitalPerLeg, max) >= min;
+  });
+  const rankedOpportunities = rankOpportunities(opportunities);
   return {
-    marketData,
-    filterResult,
-    rankedOpportunities,
-    best,
-    report: formatOpportunityReport(filterResult, rankedOpportunities)
+    marketData, rejected, rankedOpportunities,
+    best: rankedOpportunities[0] ?? null,
+    report: formatOpportunityReport(rejected, rankedOpportunities)
   };
 }

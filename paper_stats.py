@@ -104,10 +104,10 @@ def main():
 
     # ---- time use, from the 15-min snapshots (gaps while the PC is off are simply not counted)
     in_mkt = [s for s in snaps if s['positions']]
-    waiting = [s for s in snaps if not s['positions'] and (s['transit'] > 0 or s.get('pendingOperatorTransfer', False))]
+    waiting = [s for s in snaps if not s['positions'] and s.get('pendingOperatorTransfer')]
     util = [sum(abs(p['szi']) * p['mark'] for p in s['positions'].values()) / s['equity'] for s in in_mkt]
 
-    # ---- risk: drawdown on the equity curve (transfers in transit included), daily Sharpe
+    # ---- risk: drawdown on the equity curve, daily Sharpe
     curve = [(start['t'], start_cap)] + [(s['t'], s['equity']) for s in snaps]
     peak, mdd, mdd_abs, mdd_t = -math.inf, 0.0, 0.0, None
     for t, eq in curve:

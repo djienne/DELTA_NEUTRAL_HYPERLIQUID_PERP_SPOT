@@ -1,7 +1,7 @@
 import { perpToSpot } from './symbols.js';
 import { setLeverageTo1x } from './leverage.js';
 import { getKnownFee, getSizeMismatchPercent, getOrderFees, normalizeOrderOutcome, assertCompleteFill } from './order-fill.js';
-import { getMaxOpenHedgeMismatchPercent, getMinFillRatio, getTakerFees, getMaxBidAskSpreadPercent } from './risk.js';
+import { getMaxOpenHedgeMismatchPercent, getMinFillRatio, getOrderSizeLimits, getTakerFees, getMaxBidAskSpreadPercent } from './risk.js';
 import { getPerpPositions, getSpotBalances, executableSize, formatPrice } from './positions.js';
 
 /**
@@ -33,10 +33,11 @@ async function getOpenExposure(hyperliquid, perpSymbol, spotSymbol) {
   };
 }
 
-// Executable size of a leg at its fresh book mid; 0 below the $10 minimum or one lot (see executableSize).
+// Executable size of a leg at its book mid; 0 below the $10 minimum or one lot (see executableSize). The book is fetched anew
+// and cached for the order that follows: a retry must not repeat the limit price the market has just moved through.
 export async function legSize(hyperliquid, symbol, isSpot, size) {
   const id = await hyperliquid.getAssetId(symbol, isSpot);
-  const book = await hyperliquid.getFreshBidAsk(hyperliquid.getCoinForOrderbook(symbol, id));
+  const book = await hyperliquid.getFreshBidAsk(hyperliquid.getCoinForOrderbook(symbol, id), { force: true });
   return executableSize(hyperliquid, symbol, isSpot, size, book.mid);
 }
 
@@ -52,7 +53,7 @@ export async function placeLeg(hyperliquid, config, symbol, side, size, isSpot, 
   const executable = await legSize(hyperliquid, symbol, isSpot, size);
   if (!executable) return null;
   const result = await sendLeg(hyperliquid, config, symbol, side, executable, isSpot, reduceOnly);
-  return assertCompleteFill(result, executable, { minFillRatio: getMinFillRatio(config) });  // its .result is the reply
+  return assertCompleteFill(result, executable, getMinFillRatio(config));  // its .result is the reply
 }
 
 function closeSideForPerpPosition(perpPosition) {
@@ -74,7 +75,7 @@ function orderFailureSummary(label, outcome) {
   if (!outcome.filled) {
     return `${label}: ${outcome.error || 'not filled'}`;
   }
-  if (outcome.status === 'partial') {
+  if (!outcome.isCompleteFill) {
     return `${label}: partial fill ${outcome.fillSize}`;
   }
   return `${label}: filled ${outcome.fillSize}`;
@@ -119,8 +120,7 @@ export async function openDeltaNeutralPosition(hyperliquid, opportunity, balance
     console.log(`[Trade] Prices - PERP: $${formatPrice(perpMid)}, SPOT: $${formatPrice(spotMid)}`);
   }
 
-  // Get minimum notional from config (with fallback to 20 if not specified)
-  const minNotional = config.trading?.minOrderSizeUSD?.[symbol] || 20;
+  const { min: minNotional, max: maxNotional } = getOrderSizeLimits(config, symbol);
 
   // Get utilization from config (default to 95%)
   const utilization = config.trading?.balanceUtilizationPercent || 95;
@@ -133,8 +133,7 @@ export async function openDeltaNeutralPosition(hyperliquid, opportunity, balance
   const availablePerpNotional = perpBalance * (utilization / 100);
   const availableSpotNotional = spotBalance * (utilization / 100);
   // Use the smaller of the two to ensure both sides can be filled
-  const maxOrderSizeUSD = config.trading?.maxOrderSizeUSD?.[symbol] ?? config.trading?.maxOrderSizeUSD ?? Infinity;
-  const availableNotional = Math.min(availablePerpNotional, availableSpotNotional, maxOrderSizeUSD);
+  const availableNotional = Math.min(availablePerpNotional, availableSpotNotional, maxNotional);
 
   if (verbose) {
     console.log(`[Trade] Available capital:`);
@@ -146,13 +145,7 @@ export async function openDeltaNeutralPosition(hyperliquid, opportunity, balance
   if (availableNotional < minNotional) {
     const errorMsg = `Insufficient capital for ${symbol}: $${availableNotional.toFixed(2)} available < $${minNotional.toFixed(2)} minimum required`;
     console.error(`[Trade] ❌ ${errorMsg}`);
-    return {
-      success: false,
-      error: errorMsg,
-      symbol: symbol,
-      availableCapital: availableNotional,
-      minimumRequired: minNotional
-    };
+    return { success: false, error: errorMsg, symbol };
   }
 
   // Calculate position sizes based on available capital (the spot buy is grossed up by its fee, see below)
@@ -206,18 +199,8 @@ export async function openDeltaNeutralPosition(hyperliquid, opportunity, balance
 
   // Verify both orders filled enough to be a managed hedge.
   const minFillRatio = getMinFillRatio(config);
-  const perpOutcome = normalizeOrderOutcome(perpSettled, {
-    requestedSize: perpSizeRounded,
-    minFillRatio,
-    fallbackPrice: perpMid,
-    context: { symbol: perpSymbol, side: 'sell', isSpot: false, phase: 'open' }
-  });
-  const spotOutcome = normalizeOrderOutcome(spotSettled, {
-    requestedSize: spotSizeRounded,
-    minFillRatio,
-    fallbackPrice: spotMid,
-    context: { symbol: spotSymbol, side: 'buy', isSpot: true, phase: 'open' }
-  });
+  const perpOutcome = normalizeOrderOutcome(perpSettled, { requestedSize: perpSizeRounded, minFillRatio });
+  const spotOutcome = normalizeOrderOutcome(spotSettled, { requestedSize: spotSizeRounded, minFillRatio });
   const perpResult = perpOutcome.result;
   const spotResult = spotOutcome.result;
   const perpFilled = perpOutcome.isCompleteFill ? perpOutcome.filled : null;
@@ -341,9 +324,6 @@ export async function closeDeltaNeutralPosition(hyperliquid, position, config, o
     spot: { size: 0, notional: 0, feesActual: 0, feesEstimated: 0 }
   };
   let accountingComplete = options.accountingComplete !== false && position.accountingComplete !== false;
-  // Older states stored an estimate for all opening fees even when some actual fees were supplied.
-  const legacyMixedFees = position.accountingComplete === undefined && position.openFeesActual > 0 && position.openFeesEstimated > 0;
-  if (legacyMixedFees) accountingComplete = false;
   let exposure = await getOpenExposure(hyperliquid, perpSymbol, spotSymbol);
   if ((!exposure.perp && position.perpSize > 0) || (!exposure.spot && position.spotSize > 0) ||
       (exposure.perp && exposure.perp.side !== 'SHORT')) accountingComplete = false;
@@ -369,7 +349,6 @@ export async function closeDeltaNeutralPosition(hyperliquid, position, config, o
       const total = fills[orders[i].leg];
       if (result.status === 'rejected') { accountingComplete = false; return; }
       const outcome = normalizeOrderOutcome(result.value, { requestedSize: orders[i].size });
-      if (outcome.unknown) accountingComplete = false;
       if (!outcome.filled) return;
       const price = Number(outcome.filled.avgPx);
       if (!(price > 0) || !Number.isFinite(price) || !(outcome.fillSize > 0)) { accountingComplete = false; return; }
@@ -406,7 +385,7 @@ export async function closeDeltaNeutralPosition(hyperliquid, position, config, o
   }
   if (!Number.isFinite(fundingPnl)) accountingComplete = false;
   const feesActual = (position.openFeesActual ?? 0) + fills.perp.feesActual + fills.spot.feesActual;
-  const feesEstimated = (legacyMixedFees ? 0 : position.openFeesEstimated ?? 0) + fills.perp.feesEstimated + fills.spot.feesEstimated;
+  const feesEstimated = (position.openFeesEstimated ?? 0) + fills.perp.feesEstimated + fills.spot.feesEstimated;
   const pricePnl = perpPnl !== null && spotPnl !== null ? perpPnl + spotPnl : null;
   const totalPnl = accountingComplete ? pricePnl + fundingPnl - feesActual - feesEstimated : null;
   if (verbose) console.log(`[Trade] Closed; PnL ${totalPnl === null ? 'unavailable' : totalPnl.toFixed(4)}; residual inventory ${JSON.stringify(residualInventory)}`);

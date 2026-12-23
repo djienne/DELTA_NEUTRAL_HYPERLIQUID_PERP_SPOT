@@ -53,6 +53,12 @@ test('filters: the base pair passes on its 7d average; each threshold just cross
   }
 });
 
+test('a pair whose minimum order exceeds the capital of one leg is rejected, so it can never be the best', () => {
+  const { opportunities, rejected } = filterOpportunities(baseMarketData(), THRESHOLDS, symbol => symbol !== 'BTC');
+  assert.equal(opportunities.length, 0);
+  assert.deepEqual(rejected.capital, [{ symbol: 'BTC' }]);
+});
+
 test('ranking: higher 7d funding first; a tie goes to the higher volume', () => {
   const ranked = (...opps) => rankOpportunities(opps.map(([symbol, avgFundingRate, totalVolumeUSDC]) => ({ symbol, avgFundingRate, totalVolumeUSDC }))).map(o => o.symbol);
   assert.deepEqual(ranked(['A', 0.1, 9e9], ['B', 0.3, 1e8]), ['B', 'A']);

@@ -24,11 +24,10 @@ export function getTakerFees(config = {}) {
   };
 }
 
-export function getStartupCleanupMode(config = {}) {
-  const mode = config.risk?.startupCleanupMode ?? 'hedge-only';
-  const allowedModes = new Set(['report-only', 'hedge-only', 'hedge-or-close']);
-
-  return allowedModes.has(mode) ? mode : 'hedge-only';
+// Notional limits (USD) of one leg of a new position. maxOrderSizeUSD: a number, a per-symbol map, or null (uncapped).
+export function getOrderSizeLimits(config = {}, symbol) {
+  const { minOrderSizeUSD, maxOrderSizeUSD } = config.trading ?? {};
+  return { min: minOrderSizeUSD?.[symbol] || 20, max: maxOrderSizeUSD?.[symbol] ?? maxOrderSizeUSD ?? Infinity };
 }
 
 export function getManagedSpotSymbols(config = {}, currentPosition = null) {

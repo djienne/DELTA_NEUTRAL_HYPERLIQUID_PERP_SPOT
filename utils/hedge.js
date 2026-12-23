@@ -75,7 +75,7 @@ export async function analyzeHedgeNeeds(hyperliquid, options = {}) {
 
 export async function createHedge(hyperliquid, need, config, { verbose = false } = {}) {
   if (!need.targetSymbol || !need.targetMarket || !need.targetSide || !need.targetSize) {
-    return { success: false, requiresClose: true, error: 'No safe hedge order is available', hedgeNeed: need };
+    return { success: false, error: 'No safe hedge order is available', hedgeNeed: need };
   }
   try {
     const isSpot = need.targetMarket === 'SPOT';
@@ -86,7 +86,7 @@ export async function createHedge(hyperliquid, need, config, { verbose = false }
     const fill = await placeLeg(hyperliquid, config, need.targetSymbol, need.targetSide, wanted, isSpot);
     if (!fill) return { success: false, dust: true, error: 'Hedge difference below executable minimum', hedgeNeed: need };
     if (verbose) console.log(`[Hedge] ${need.targetSymbol}: ${fill.fillSize} @ ${fill.fillPrice}`);
-    return { success: true, hedgeNeed: need, fillPrice: fill.fillPrice, fillSize: fill.fillSize, result: fill.result };
+    return { success: true, hedgeNeed: need, result: fill.result };
   } catch (error) {
     return { success: false, error: error.message, unknown: error.isUnknownOrderOutcome === true, hedgeNeed: need };
   }

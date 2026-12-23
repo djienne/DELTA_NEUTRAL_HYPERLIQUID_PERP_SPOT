@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getManagedSpotSymbols, getManagedPerpSymbols, getStartupCleanupMode } from '../../utils/risk.js';
+import { getManagedSpotSymbols, getManagedPerpSymbols } from '../../utils/risk.js';
 import { analyzeDeltaNeutral, getPerpPositions, getSpotBalances } from '../../utils/positions.js';
 import { rebalanceNeeded } from '../../utils/balance.js';
-
-test('startup cleanup mode is allowlisted', () => {
-  assert.equal(getStartupCleanupMode({ risk: { startupCleanupMode: 'unexpected' } }), 'hedge-only');
-});
 
 test('managed perp and spot symbols derive from configured pairs and current state', () => {
   const config = { trading: { pairs: ['BTC', 'ETH'] } };

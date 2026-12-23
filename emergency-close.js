@@ -13,6 +13,8 @@ import fs from 'fs';
  * - Uses reduceOnly flag for PERP to prevent opening new positions
  * - Continues even if some closes fail
  *
+ * Stop the live bot first (docker compose stop, or Ctrl+C): a running bot reopens a position at its next hourly check.
+ *
  * Usage: node emergency-close.js
  */
 
@@ -56,6 +58,7 @@ async function closePosition(hyperliquid, position, type) {
 async function main() {
   console.log('═'.repeat(80));
   console.log('⚠️  EMERGENCY CLOSE - Closing ALL Positions');
+  console.log('    A running live bot reopens a position within the hour: stop it (docker compose stop) if you have not.');
   console.log('═'.repeat(80));
   console.log();
 

@@ -73,7 +73,6 @@ export async function getPerpPositions(hyperliquid, user = null, options = {}) {
       const entryPx = parseFloat(asset.entryPx || '0');
       const positionValue = parseFloat(asset.positionValue || '0');
       const unrealizedPnl = parseFloat(asset.unrealizedPnl || '0');
-      const returnOnEquity = parseFloat(asset.returnOnEquity || '0');
 
       // Determine side (positive size = long, negative = short)
       const side = size > 0 ? 'LONG' : size < 0 ? 'SHORT' : 'NONE';
@@ -89,11 +88,7 @@ export async function getPerpPositions(hyperliquid, user = null, options = {}) {
           sizeRaw: size,
           entryPrice: entryPx,
           positionValue: Math.abs(positionValue),
-          unrealizedPnl: unrealizedPnl,
-          returnOnEquity: returnOnEquity * 100, // Convert to percentage
-          leverage: parseFloat(asset.leverage?.value || '0'),
-          liquidationPx: parseFloat(asset.liquidationPx || '0'),
-          marginUsed: parseFloat(asset.marginUsed || '0')
+          unrealizedPnl: unrealizedPnl
         });
       }
     }
@@ -145,7 +140,6 @@ export async function getSpotBalances(hyperliquid, user = null, options = {}) {
       const coin = balance.coin;
       const total = parseFloat(balance.total || '0');
       const hold = parseFloat(balance.hold || '0');
-      const available = total - hold;
       if ((!managedSet || managedSet.has(coin)) && (!Number.isFinite(total) || !Number.isFinite(hold) || total < 0 || hold < 0 || hold > total)) {
         throw new Error(`Invalid spot exposure for ${coin}`);
       }
@@ -158,11 +152,7 @@ export async function getSpotBalances(hyperliquid, user = null, options = {}) {
         balances.push({
           symbol: coin,
           total: total,
-          hold: hold,
-          available: available,
-          price: Number.isFinite(price) ? price : null,
-          valueUSD: Number.isFinite(valueUSD) ? valueUSD : null,
-          token: balance.token
+          valueUSD: Number.isFinite(valueUSD) ? valueUSD : null
         });
       }
     }

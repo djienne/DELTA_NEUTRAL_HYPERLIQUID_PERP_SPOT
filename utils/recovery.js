@@ -94,7 +94,8 @@ export async function reconcilePendingIntent(connector, botState, persist = save
     return next;
   }
   if (chain.status === 'imbalanced') {
-    await autoHedgeAll(connector, config, { fallbackToClose: false, ...managedScope(botState.position, intent) });
+    // A rejected hedge closes the measured excess instead of leaving a naked leg; an unknown order outcome never does
+    await autoHedgeAll(connector, config, { fallbackToClose: true, ...managedScope(botState.position, intent) });
     chain = await verifyPositionOnChain(connector, botState);
   }
   if (chain.status === 'delta_neutral' && chain.pair.symbol === intent.symbol) {

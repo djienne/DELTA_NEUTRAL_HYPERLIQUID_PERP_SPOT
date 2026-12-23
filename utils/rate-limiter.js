@@ -1,49 +1,18 @@
-/**
- * Sliding Window Rate Limiter
- */
+/** At most maxRequests of request weight per sliding window of windowMs; waitForSlot waits until `weight` fits. */
 export class SlidingWindowRateLimiter {
-  constructor(options = {}) {
-    this.maxRequests = options.maxRequests || 100;
-    this.windowMs = options.windowMs || 1000;
+  constructor({ maxRequests, windowMs }) {
+    this.maxRequests = maxRequests;
+    this.windowMs = windowMs;
     this.requests = [];
   }
 
-  getCurrentWeight() {
-    this.cleanup();
-    return this.requests.reduce((sum, request) => {
-      return sum + request.weight;
-    }, 0);
-  }
-
-  canRequest(weight = 1) {
-    return this.getCurrentWeight() + weight <= this.maxRequests;
-  }
-
-  tryRequest(weight = 1) {
-    this.cleanup();
-
-    if (!this.canRequest(weight)) {
-      return false;
-    }
-
-    this.requests.push({
-      timestamp: Date.now(),
-      weight
-    });
-    return true;
-  }
-
   async waitForSlot(weight = 1) {
-    while (!this.canRequest(weight)) {
+    for (;;) {
+      const now = Date.now();
+      this.requests = this.requests.filter(r => now - r.timestamp < this.windowMs);
+      if (this.requests.reduce((sum, r) => sum + r.weight, 0) + weight <= this.maxRequests) break;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
-    this.tryRequest(weight);
-  }
-
-  cleanup() {
-    const now = Date.now();
-    this.requests = this.requests.filter(request => {
-      return now - request.timestamp < this.windowMs;
-    });
+    this.requests.push({ timestamp: Date.now(), weight });
   }
 }

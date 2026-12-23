@@ -76,7 +76,7 @@ Real-time display shows: position details, funding info, accumulated earnings, p
 }
 ```
 
-**What to do**: make the transfer written in `action`. Within 2 minutes the bot sees it, logs `Transfer received`, and resumes by itself. `"status": "OK"` means nothing to do; `updated` is the last check, so an old value means the bot is not running.
+**What to do**: make the transfer written in `action`. Within 2 minutes the bot sees it, logs `Transfer received`, and resumes by itself. `"status": "OK"` means nothing to do. The file is written only when the bot is about to open a position, so an old `updated` is normal while it holds one.
 
 **Why ± 5 points**: an imbalance δ wastes about δ of the capital for a whole holding period H (~25 days), while waiting for you wastes all of it for your response time D. Holding is worth it when δ > D / H: 10% fits a response within ~2.5 days. Answer faster and you can lower it (2% for ~12 h).
 
@@ -94,13 +94,13 @@ Real-time display shows: position details, funding info, accumulated earnings, p
 
 **The bot automatically**:
 - Ranks pairs by **7-day average funding** (the one-hour rate is too noisy to predict the next weeks)
-- Filters by liquidity ($75M+ volume, tight spreads)
+- Filters by liquidity ($75M+ volume, tight spreads) and skips pairs whose minimum order is larger than one leg of your account (BTC needs $150 per side)
 - Sets leverage to 1x isolated per-pair before opening
 - Opens positions using 95% of balance
 - Holds at least 30 days (configurable), then **switches only if the expected gain beats the cost**:
   `(candidate 7d avg − held 7d avg) × switchHorizonDays > taker fees on 4 legs + spreads` (≈12 APY-point gap at base fees)
 - Closes a position whose 7d average turned negative when its expected loss over the horizon exceeds the closing cost, even inside the minimum hold
-- Fixes unhedged or mismatched legs at startup (it never moves USDC between PERP and SPOT: see below)
+- Fixes unhedged or mismatched legs at startup and before every decision; if the exchange rejects the hedge, it closes the excess instead (it never moves USDC between PERP and SPOT: see below)
 
 The switch parameters were measured on 2 years of Hyperliquid funding history (a 7d-average gap is worth ≈8 days of funding over the next 14 days) and checked out-of-sample. Re-run `node tests/check-switch-calibration.js` (read-only) every month or so and update `config.json` only if the estimate leaves its plateau.
 
@@ -115,7 +115,7 @@ node tests/check-opportunities.js      # Entry filters and 7-day funding ranking
 
 ### Emergency Operations
 ```bash
-node emergency-close.js                # Close all positions
+node emergency-close.js                # Close all positions. Stop the live bot first: a running one reopens within the hour
 node tests/hedge-positions.js --analyze   # Check for imbalances
 node tests/hedge-positions.js --execute   # Fix imbalances
 ```
@@ -203,7 +203,6 @@ For a sub-account, create the API key on the master account. Move USDC between t
 - `thresholds.minFundingRatePercent`: Min funding APY (default: 5%)
 - `risk.maxHedgeMismatchPercent`: Maximum live size mismatch (default: 2%); differences below the executable order minimum are reported as dust.
 - `risk.minFillRatio`: Minimum fill ratio required before an order is treated as complete
-- `risk.startupCleanupMode`: Startup behavior for imbalanced exposure (`report-only`, `hedge-only`, or `hedge-or-close`; default: `hedge-only`). While running, a rejected re-hedge (e.g. the short was liquidated) always closes the measured excess instead
 
 ---
 
@@ -212,12 +211,12 @@ For a sub-account, create the API key on the master account. Move USDC between t
 * ✅ **Automated Selection**: Ranks opportunities by 7-day average funding
 * ✅ **Parallel Execution**: Opens PERP+SPOT simultaneously
 * ✅ **State Persistence**: Recovers positions after restart
-* ✅ **Auto-fixing**: Fixes imbalanced positions at startup
+* ✅ **Auto-fixing**: Repairs imbalanced positions, retrying every 2 minutes
 * ✅ **Cost-Aware Switching**: Switches or closes only when the expected funding gain beats fees + spread
 * ✅ **Quality Filters**: Volume, spreads, funding thresholds
 * ✅ **Real-time Monitoring**: Status updates every 2 minutes
 * ✅ **Funding History**: Tracks accumulated earnings
-* ✅ **Error Handling**: Weighted API rate limiter; a failed cycle is logged and retried
+* ✅ **Error Handling**: Weighted API rate limiter; a failed read is repeated once, a failed cycle is logged and retried
 * ✅ **Docker Support**: Easy containerized deployment
 * ✅ **Paper Trading**: Realistic dry run of the same code on live market data (`paper-bot` container)
 * ✅ **Rebalance Hold**: Pauses and asks for a manual PERP ↔ SPOT transfer when the split drifts past ± 5 points
@@ -244,7 +243,7 @@ bot.js (main loop)
   └─ report.js → status screen (position part)
 ```
 
-**Utilities**: `position-decision.js` (switch rule), `funding.js`, `volume.js`, `spread.js`, `arbitrage.js`, `positions.js`, `leverage.js`, `risk.js`
+**Utilities**: `position-decision.js` (switch rule), `funding.js`, `volume.js`, `spread.js`, `positions.js`, `leverage.js`, `risk.js`
 
 **Connector**: `hyperliquid.js` (REST API, EIP-712 signatures, rate limiting); `utils/paper-exchange.js` swaps in the simulated account for paper trading
 

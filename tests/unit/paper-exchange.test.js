@@ -165,6 +165,23 @@ test('outage liquidation: a candle high above the 1x short liquidation price rem
   assert.ok(paper.ledger.pendingFunding.every(f => f.hour <= h));
 });
 
+test('a transfer landing while the bot reads its balances never shows money in both accounts', async () => {
+  const { paper } = makePaper();
+  await paper.loadMeta();
+  const now = Date.now();
+  paper.mutate(L => { L.perpUSDC = 400; L.spotUSDC = 600; L.transfers.push({ amount: 100, to: 'perp', startedAt: now, eta: now }); });
+  const allMids = paper.getAllMids.bind(paper);
+  paper.getAllMids = async () => { const mids = await allMids(); paper.mutate(L => paper.landTransfers(L, now)); return mids; };
+  assert.equal((await getBalances(paper)).totalBalance, 1000);
+});
+
+test('equity: a spot book without a mid is valued at the perp mid, not at zero', async () => {
+  const { paper } = makePaper();
+  await paper.loadMeta();
+  paper.mutate(L => { L.spotUSDC = 400; L.spotTokens.UBTC = 1; });
+  assert.equal(paper.equity({ BTC: '100' }).equity, 1000);
+});
+
 test('simulated manual transfer: does what rebalance-status.json asks, one at a time; lands once after the delay, survives a restart, counts in equity', async () => {
   const { paper, dir } = makePaper();
   const mids = { BTC: '100', '@142': '100' };

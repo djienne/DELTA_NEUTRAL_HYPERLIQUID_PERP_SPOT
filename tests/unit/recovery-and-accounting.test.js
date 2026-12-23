@@ -95,6 +95,12 @@ test('partial hedge fallback closes only newly measured excess, not the whole or
   assert.equal(e.perps.BTC, -0.5); assert.equal(e.spots.UBTC, 0.5);
 });
 
+test('opening recovery: an orphan spot leg whose re-hedge is rejected is sold, never left naked', async () => {
+  const e = exchange({}, { UBTC: 1 }); e.execution = c => c.options.isSpot ? { size: c.size, price: 100 } : { reject: true };
+  await reconcilePendingIntent(e, { ...initial('opening'), position: null }, () => {});
+  assert.deepEqual(e.spots, {}); assert.deepEqual(e.perps, {});
+});
+
 test('unknown hedge outcome is re-read and does not trigger a blind fallback', async () => {
   const e = exchange({}, {UBTC:1});
   e.execution = () => { e.perps.BTC = -1; return {error:Object.assign(new Error('timeout'),{isUnknownOrderOutcome:true})}; };

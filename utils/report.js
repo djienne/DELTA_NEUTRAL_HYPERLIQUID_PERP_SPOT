@@ -10,9 +10,7 @@ export const colors = {
   cyan: '\x1b[36m',
   green: '\x1b[32m',
   yellow: '\x1b[33m',
-  red: '\x1b[31m',
-  blue: '\x1b[34m',
-  magenta: '\x1b[35m'
+  red: '\x1b[31m'
 };
 
 export function formatKnown(value, decimals = 2) {
@@ -23,7 +21,7 @@ export function formatKnown(value, decimals = 2) {
  * The status screen's position part: the held position (entry, funding, age, minimum hold) or the flat status.
  * bot.js displayStatus prints the header, runs the ON HOLD / recovery re-checks and prints the market table.
  */
-export async function printPositionStatus(state, hyperliquid, MIN_HOLD_TIME_MS, CHECK_INTERVAL_MS) {
+export async function printPositionStatus(state, hyperliquid, MIN_HOLD_TIME_MS) {
   if (hasPosition(state)) {
     const position = getCurrentPosition(state);
 
@@ -104,10 +102,6 @@ export async function printPositionStatus(state, hyperliquid, MIN_HOLD_TIME_MS, 
 
   } else {
     console.log(`${colors.bright}Position:${colors.reset} None`);
-    console.log(`${colors.bright}Status:${colors.reset} 🔍 Looking for opportunities...`);
-    const nextCheck = state.lastOpportunityCheck
-      ? new Date(state.lastOpportunityCheck + CHECK_INTERVAL_MS).toLocaleTimeString()
-      : 'on next cycle';
-    console.log(`${colors.dim}Next check: ${nextCheck}${colors.reset}`);
+    console.log(`${colors.bright}Status:${colors.reset} 🔍 Looking for opportunities (hourly check)...`);
   }
 }

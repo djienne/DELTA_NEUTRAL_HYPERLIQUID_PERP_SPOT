@@ -23,6 +23,16 @@ test('central market data preserves full-precision requests and never falls back
   await assert.rejects(connector.requestL2BookRest('BTC'), /hub down/);
 });
 
+test('a failed read is repeated once; an order never is', async () => {
+  let calls = 0;
+  const fetch = async () => (++calls === 1 ? { ok: false, status: 502, text: async () => 'bad gateway' } : { ok: true, status: 200, json: async () => ({ BTC: '1' }) });
+  const connector = new HyperliquidConnector({ wallet: '0x0', fetch, infoRetryDelayMs: 0, marketDataHub: '' });
+  assert.deepEqual(await connector.getAllMids(), { BTC: '1' });
+  calls = 0; connector.signedPayload = async () => ({});
+  await assert.rejects(connector.createOrderRest({}, 1), /outcome unknown/);
+  assert.equal(calls, 1);
+});
+
 test('infoRequest uses injected fetch and weighted REST limiter', async () => {
   const weights = [];
   const requests = [];

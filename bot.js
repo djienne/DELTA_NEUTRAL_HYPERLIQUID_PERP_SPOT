@@ -4,8 +4,7 @@ import { getBalances, rebalanceNeeded } from './utils/balance.js';
 import { findBestOpportunities } from './utils/opportunity.js';
 import { openDeltaNeutralPosition, closeDeltaNeutralPosition } from './utils/trade.js';
 import { logStatistics, formatMarketTable } from './utils/statistics.js';
-import { autoHedgeAll, analyzeHedgeNeeds, formatHedgeReport } from './utils/hedge.js';
-import { getStartupCleanupMode } from './utils/risk.js';
+import { autoHedgeAll } from './utils/hedge.js';
 import { getCurrentPositionFundingSignal, decide } from './utils/position-decision.js';
 import { PaperConnector } from './utils/paper-exchange.js';
 import { formatPrice } from './utils/positions.js';
@@ -59,6 +58,8 @@ let statusInterval = null;
 let activeCyclePromise = null;
 let shutdownRequested = false;
 let rebalanceHold = null;  // { since } while ON HOLD waiting for a manual PERP<->SPOT transfer
+const openFailures = new Map();  // symbol -> times of its failed openings, see canRetryOpen
+let repairPending = false; // a hedge repair of an unbalanced position failed: retried every status tick, not only hourly
 let lastAnalysis = null;   // the last hourly market scan (findBestOpportunities + time), shown by displayStatus
 
 function timestamp() {
@@ -109,67 +110,6 @@ async function initialize() {
 }
 
 /**
- * Clean up imbalanced positions at startup
- * Uses the hedge utility to automatically hedge or close unhedged positions
- */
-async function cleanupImbalancedPositions() {
-  console.log('[Bot] Checking for imbalanced positions to hedge...');
-  console.log();
-
-  try {
-    if ((await verifyPositionOnChain(hyperliquid, state)).status === 'ambiguous') return;
-    const startupCleanupMode = getStartupCleanupMode(config);
-    const scope = managedScope(hasPosition(state) ? getCurrentPosition(state) : null);
-
-    if (startupCleanupMode === 'report-only') {
-      const analysis = await analyzeHedgeNeeds(hyperliquid, { verbose: false, ...scope });
-
-      console.log('[Bot] Startup cleanup mode: report-only');
-      console.log(formatHedgeReport(analysis));
-      return;
-    }
-
-    if (startupCleanupMode === 'hedge-only') {
-      console.log('[Bot] Startup cleanup mode: hedge-only (will not close positions if hedging fails)');
-    } else {
-      console.log('[Bot] Startup cleanup mode: hedge-or-close (may close positions if hedging fails)');
-    }
-
-    const results = await autoHedgeAll(hyperliquid, config, {
-      verbose: true,
-      fallbackToClose: startupCleanupMode === 'hedge-or-close',
-      ...scope
-    });
-    if (results.totalProcessed > 0 && state.position) {
-      state = { ...state, position: { ...state.position, accountingComplete: false } };
-      saveState(state);
-    }
-
-    if (results.totalProcessed === 0) {
-      console.log(results.success ? '[Bot] No executable hedge repairs needed' : '[Bot] Recovery blocked: manual resolution required');
-      console.log();
-      return;
-    }
-
-    // Log summary
-    if (results.hedged.length > 0) {
-      console.log(`[Bot] ✅ Successfully hedged ${results.hedged.length} position(s)`);
-    }
-    if (results.closed.length > 0) {
-      console.log(`[Bot] 🔒 Closed ${results.closed.length} position(s) (hedge failed)`);
-    }
-    if (results.failed.length > 0) {
-      console.log(`[Bot] ⚠️  ${results.failed.length} position(s) could not be hedged or closed`);
-    }
-    console.log();
-
-  } catch (error) {
-    console.error('[Bot] ❌ Error during cleanup:', error.message);
-    console.log();
-  }
-}
-
-/**
  * Main bot cycle
  */
 async function runCycle() {
@@ -178,6 +118,7 @@ async function runCycle() {
     console.error('[Bot] Pending recovery unresolved; discretionary trading blocked');
     return;
   }
+  repairPending = false;
   cycleCount++;
 
   console.log('='.repeat(80));
@@ -215,8 +156,10 @@ async function runCycle() {
       } else if (onChainPosition.status === 'imbalanced') {
         console.log(`${timestamp()} [Bot] Managed on-chain exposure is imbalanced. Halting new decisions this cycle.`);
         // A rejected re-short (e.g. no perp margin left after a liquidation) sells the measured spot excess instead of
-        // leaving a naked long; an unknown order outcome never falls back. Startup keeps risk.startupCleanupMode.
+        // leaving a naked long; an unknown order outcome never falls back.
+        repairPending = true;
         const repair = await autoHedgeAll(hyperliquid, config, { verbose: true, fallbackToClose: true, ...managedScope(position) });
+        repairPending = !repair.success;
         if (repair.totalProcessed > 0) {
           state = { ...state, position: { ...state.position, accountingComplete: false } };
           saveState(state);
@@ -270,8 +213,9 @@ async function runCycle() {
         if (onChainPosition.status === 'delta_neutral') {
           state = adoptOnChainPair(onChainPosition.pair, state, 'existing managed exposure');
         } else {
-          console.log(`${timestamp()} [Bot] Status: ${onChainPosition.status}. Attempting hedge-only startup reconciliation.`);
-          await autoHedgeAll(hyperliquid, config, { verbose: true, fallbackToClose: false, ...managedScope(null) });
+          console.log(`${timestamp()} [Bot] Status: ${onChainPosition.status}. Hedging it, or closing the excess if the hedge is rejected.`);
+          repairPending = true;
+          repairPending = !(await autoHedgeAll(hyperliquid, config, { verbose: true, fallbackToClose: true, ...managedScope(null) })).success;
         }
         return;
       }
@@ -305,7 +249,10 @@ async function runCycle() {
  */
 async function scanMarkets() {
   console.log(`${timestamp()} [3/6] Checking opportunities...`);
-  const analysis = await findBestOpportunities(hyperliquid, config.trading.pairs, config, { verbose: true });
+  // The held pair is always scanned: without its funding signal (removed from trading.pairs) it would be held forever
+  const held = getCurrentPosition(state);
+  const symbols = [...new Set([...config.trading.pairs.filter(canRetryOpen), ...(held ? [held.symbol] : [])])];
+  const analysis = await findBestOpportunities(hyperliquid, symbols, config, await capitalPerLeg(held));
   lastAnalysis = { ...analysis, time: Date.now() };
   if (cycleCount % STATS_LOG_INTERVAL === 1) {
     try {
@@ -318,6 +265,26 @@ async function scanMarkets() {
   console.log(analysis.report);
   console.log();
   return analysis;
+}
+
+/**
+ * After two failed openings within a day a pair is skipped until they are a day old. A leg the exchange keeps rejecting
+ * (e.g. open interest at its cap) would otherwise cost the other leg's round-trip fees every hour. In memory: a restart
+ * allows two more tries.
+ */
+function canRetryOpen(symbol) {
+  const recent = (openFailures.get(symbol) ?? []).filter(t => Date.now() - t < 24 * 60 * 60 * 1000);
+  return recent.length < 2;
+}
+
+/**
+ * USD one leg of the next position can use: the held leg's entry value (a hedged account keeps its size), or when flat
+ * the smaller side at the most uneven split checkRebalance still trades (beyond it, the transfer restores 50/50).
+ */
+async function capitalPerLeg(held) {
+  if (held) return held.positionValue ?? Infinity;
+  const { totalBalance } = await getBalances(hyperliquid);
+  return totalBalance * (0.5 - MAX_BALANCE_IMBALANCE_PERCENT / 200) * (config.trading.balanceUtilizationPercent || 95) / 100;
 }
 
 /**
@@ -371,6 +338,7 @@ async function checkRebalance() {
  * unless exposure may exist on-chain, which the next start (reconcilePendingIntent) then resolves.
  */
 async function openPosition(opportunity, reason) {
+  if (shutdownRequested) return;
   if ((await verifyPositionOnChain(hyperliquid, state)).status !== 'none') throw new Error('Managed exposure blocks a new opening');
   const balanceReport = await checkRebalance();
   if (balanceReport.onHold) {
@@ -399,6 +367,7 @@ async function openPosition(opportunity, reason) {
     }
     console.log(`${timestamp()} [5/6] Failed to open position: ${result.error}`);
   } catch (error) {
+    openFailures.set(opportunity.symbol, [...(openFailures.get(opportunity.symbol) ?? []), Date.now()]);
     console.error(`${timestamp()} [5/6] Error opening position:`, error.message);
     if ((await verifyPositionOnChain(hyperliquid, state)).status !== 'none') {
       return;  // keep the intent: on-chain exposure must be reconciled
@@ -412,6 +381,7 @@ async function openPosition(opportunity, reason) {
  * Close the current position (throws on any failure) and optionally open a new one.
  */
 async function closeAndReopen(currentPosition, reason, newOpportunity) {
+  if (shutdownRequested) return;  // Docker kills the container 35 s after a stop: start no new trade
   console.log(`${timestamp()} [Bot] Closing position: ${reason}`);
   state = setPendingIntent(state, {
     type: 'closing',
@@ -428,7 +398,7 @@ async function closeAndReopen(currentPosition, reason, newOpportunity) {
   saveState(state);
 
   if (newOpportunity) {
-    const refreshed = await findBestOpportunities(hyperliquid, [newOpportunity.symbol], config, { verbose: false });
+    const refreshed = await findBestOpportunities(hyperliquid, [newOpportunity.symbol], config);
     if (refreshed.best) await openPosition(refreshed.best, `after close: ${reason}`);
     else console.log('[Bot] Replacement no longer passes entry filters; remaining flat');
   }
@@ -452,12 +422,12 @@ async function displayStatus() {
     }
   }
 
-  // Unresolved recovery (e.g. a close that failed on a transient error): retry every status tick, not only hourly
-  if (state?.pendingIntent && !isRunning) {
+  // Unresolved recovery or hedge repair (e.g. a transient error): retry every status tick, not only hourly
+  if ((state?.pendingIntent || repairPending) && !isRunning) {
     await runGuardedCycle();
   }
 
-  await printPositionStatus(state, hyperliquid, MIN_HOLD_TIME_MS, CHECK_INTERVAL_MS);
+  await printPositionStatus(state, hyperliquid, MIN_HOLD_TIME_MS);
 
   console.log(colors.dim + '─'.repeat(80) + colors.reset);
   console.log();
@@ -498,36 +468,20 @@ async function runGuardedCycle() {
 async function run() {
   await initialize();
 
-  // A failed recovery (e.g. a close hitting a 429) must not exit into a Docker restart loop that resends orders on every
-  // start: keep running; runCycle retries it first, and displayStatus every 2 minutes while it is pending.
-  try {
-    state = await reconcilePendingIntent(hyperliquid, state);
-  } catch (error) {
-    console.error(`${timestamp()} [Bot] Startup recovery failed, will retry: ${error.message}`);
-  }
-
-  // Clean up any imbalanced positions from failed trades
-  if (!state.pendingIntent) await cleanupImbalancedPositions();
-
-  // Run first cycle immediately
+  // The first cycle reconciles a pending intent, then checks and repairs the on-chain exposure, before any decision. A
+  // failure (e.g. a close hitting a 429) is logged and retried by displayStatus every 2 minutes: exiting instead would
+  // resend orders on every Docker restart.
   await runGuardedCycle();
-
-  // Display initial status
-  await displayStatus();
 
   // Schedule regular cycles
   cycleInterval = setInterval(async () => {
     await runGuardedCycle();
   }, CHECK_INTERVAL_MS);
 
-  // Schedule status display every 2 minutes
-  statusInterval = setInterval(async () => {
-    try {
-      await displayStatus();
-    } catch (error) {
-      console.error('[Bot] Status display error:', error.message);
-    }
-  }, STATUS_DISPLAY_INTERVAL_MS);
+  // Status now and every 2 minutes
+  const showStatus = () => displayStatus().catch(error => console.error('[Bot] Status display error:', error.message));
+  await showStatus();
+  statusInterval = setInterval(showStatus, STATUS_DISPLAY_INTERVAL_MS);
 
   console.log('[Bot] Bot is running. Press Ctrl+C to stop.');
   console.log('[Bot] Status updates every 2 minutes.');
@@ -557,7 +511,7 @@ async function shutdown(exitCode = 0) {
   if (activeCyclePromise) {
     console.log('[Bot] Waiting for active cycle to finish...');
     await Promise.race([
-      activeCyclePromise,
+      activeCyclePromise.catch(() => {}),  // its error is logged by runGuardedCycle; the shutdown must go on
       new Promise(resolve => setTimeout(resolve, 30000))
     ]);
   }
@@ -599,5 +553,3 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     void shutdown(1);
   });
 }
-
-export { timestamp };

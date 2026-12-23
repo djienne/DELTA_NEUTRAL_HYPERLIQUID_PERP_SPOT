@@ -8,4 +8,4 @@ const config = JSON.parse(fs.readFileSync('config.json', 'utf8'));
 const hyperliquid = new HyperliquidConnector({ wallet: null });
 const analysis = await findBestOpportunities(hyperliquid, config.trading.pairs, config);
 console.log(analysis.report);
-console.log('Rejected:', JSON.stringify(analysis.filterResult.rejected, null, 2));
+console.log('Rejected:', JSON.stringify(analysis.rejected, null, 2));

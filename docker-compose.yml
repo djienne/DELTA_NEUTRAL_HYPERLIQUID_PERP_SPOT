@@ -3,6 +3,7 @@ services:
     build: .
     container_name: hyperliquid-bot
     restart: unless-stopped
+    stop_grace_period: 35s  # shutdown() waits up to 30 s for in-flight orders (bot.js)
 
     # Optional runtime overrides (e.g. MIN_HOLD_TIME_MS); credentials live in hyperliquid.env
     env_file:

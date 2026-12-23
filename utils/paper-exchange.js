@@ -44,6 +44,7 @@ import HyperliquidConnector from '../hyperliquid.js';
 import { getStateFilePath, writeJsonAtomic } from './state.js';
 import { getTakerFees } from './risk.js';
 import { MIN_NOTIONAL_USD } from './positions.js';
+import { spotToPerp } from './symbols.js';
 
 const HOUR = 3600000;
 const MINUTE = 60000;
@@ -142,7 +143,7 @@ export class PaperConnector extends HyperliquidConnector {
     super({ ...options, wallet: key.address, privateKey: key.privateKey, vaultAddress: null });
     this.exchangeUrl = 'paper://exchange';
     // A third of the per-IP 1200 weight/min budget. A live bot on the same host has its own 1200 limiter, so together
-    // they can exceed the budget; 429s are retried with backoff.
+    // they can exceed the budget; a failed read is retried once, then by the next tick.
     this.restRateLimiter.maxRequests = 400;
 
     this.fees = getTakerFees(config);
@@ -351,13 +352,11 @@ export class PaperConnector extends HyperliquidConnector {
     let spot = L.spotUSDC;
     const tokens = {};
     for (const [token, amt] of Object.entries(L.spotTokens)) {
-      const mid = +mids[this.spotBookCoin(token)] || 0;
+      const mid = +mids[this.spotBookCoin(token)] || +mids[spotToPerp(token)] || 0;  // no spot mid: the perp's, never $0
       spot += amt * mid;
       tokens[token] = { amount: amt, mid };
     }
-    // transit: debited but not yet credited USDC, always 0 now that transfers settle atomically (paper_stats.py reads it)
-    return { equity: perp + spot, perp, spot, transit: 0,
-      pendingOperatorTransfer: L.transfers.length > 0,
+    return { equity: perp + spot, perp, spot, pendingOperatorTransfer: L.transfers.length > 0,
       perpUSDC: L.perpUSDC, spotUSDC: L.spotUSDC, positions, tokens };
   }
 
@@ -486,8 +485,10 @@ export class PaperConnector extends HyperliquidConnector {
 
   async perpState() {
     await this.ensureCaughtUp();
-    const mids = await this.getAllMids();
     const L = this.ledger;
+    // Flat: no request, so this and spotState read the ledger at the same instant. A transfer landing between the two
+    // reads (getBalances) would look like an imbalance and make the simulated operator move the money again.
+    const mids = Object.keys(L.positions).length ? await this.getAllMids() : {};
     let accountValue = L.perpUSDC;
     let ntl = 0;
     let marginUsed = 0;

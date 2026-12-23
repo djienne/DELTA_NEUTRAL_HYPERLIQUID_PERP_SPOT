@@ -21,11 +21,10 @@ const DEFAULT_STATE = {
   version: '1.0',
   position: null,  // Current position, or null if no position
   pendingIntent: null,
-  lastOpportunityCheck: null,
   history: []  // Historical positions
 };
 
-const DEFAULT_MAX_HISTORY = 500;
+const MAX_HISTORY = 500;
 
 function compactOrderResult(result) {
   const status = result?.response?.data?.statuses?.[0] || {};
@@ -175,8 +174,7 @@ export function recordPosition(state, positionData) {
   return {
     ...state,
     position: position,
-    pendingIntent: null,
-    lastOpportunityCheck: Date.now()
+    pendingIntent: null
   };
 }
 
@@ -235,7 +233,7 @@ export function closePosition(state, closeData) {
     ...state,
     position: null,
     pendingIntent: null,
-    history: [...state.history, historicalPosition].slice(-(state.maxHistory || DEFAULT_MAX_HISTORY))
+    history: [...state.history, historicalPosition].slice(-MAX_HISTORY)
   };
 }
 
@@ -293,36 +291,12 @@ Position: ${position.symbol} Delta-Neutral
 `.trim();
 }
 
-/**
- * Get statistics from history
- * @param {Object} state - State object
- * @returns {Object} Statistics
- */
+/** Closed positions in the history: count, total PnL of those with complete accounting, and how many lack it. */
 export function getHistoryStats(state) {
-  if (!state.history || state.history.length === 0) {
-    return {
-      totalPositions: 0,
-      totalPnl: 0,
-      unavailablePnlCount: 0,
-      avgDuration: 0,
-      avgFundingRate: 0
-    };
-  }
-
-  const totalPositions = state.history.length;
   const known = state.history.filter(p => p.accountingComplete !== false && Number.isFinite(p.totalPnl));
-  const totalPnl = known.reduce((sum, p) => sum + p.totalPnl, 0);
-  const durations = state.history.map(p => p.duration).filter(Number.isFinite);
-  const fundingRates = state.history.map(p => p.annualizedFunding).filter(Number.isFinite);
-  const avgDuration = durations.length ? durations.reduce((sum, n) => sum + n, 0) / durations.length : null;
-  const avgFundingRate = fundingRates.length ? fundingRates.reduce((sum, n) => sum + n, 0) / fundingRates.length : null;
-
   return {
-    totalPositions,
-    totalPnl,
-    unavailablePnlCount: totalPositions - known.length,
-    avgDuration,
-    avgDurationDays: avgDuration === null ? null : avgDuration / (1000 * 60 * 60 * 24),
-    avgFundingRate: avgFundingRate === null ? null : avgFundingRate * 100
+    totalPositions: state.history.length,
+    totalPnl: known.reduce((sum, p) => sum + p.totalPnl, 0),
+    unavailablePnlCount: state.history.length - known.length
   };
 }

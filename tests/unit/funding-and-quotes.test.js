@@ -5,13 +5,12 @@ import { validateFundingWindow, getFundingRatesWithHistory } from '../../utils/f
 import { getCurrentPositionFundingSignal } from '../../utils/position-decision.js';
 
 const HOUR = 3600000;
-function hours() {
-  const end = Date.now();
+function hours(end = Date.now() - 60000) {  // the bot's window ends a minute past an hour
   return Array.from({length:168},(_,i)=>({time:(Math.floor(end/HOUR)-167+i)*HOUR,fundingRate:'0.0000125'}));
 }
 
 test('seven-day funding validation rejects missing, duplicated, gapped, non-finite and out-of-window records', () => {
-  const rows=hours(), end=Date.now(), start=end-168*HOUR;
+  const end=Date.now(), rows=hours(end), start=end-168*HOUR;
   validateFundingWindow(rows,start,end);
   for(const bad of [[], rows.slice(1), [...rows.slice(1),rows[1]],
     rows.map((r,i)=>i===80?{...r,time:r.time+2*HOUR}:r),
@@ -31,6 +30,14 @@ test('funding history errors and empty history never fall back to a negative cur
     assert.equal(signal.available,outcome==='valid');
     if(signal.available) assert.ok(signal.fundingRate>0);
   }
+});
+
+test('a scan just after the hour, before its funding row is published, still sees 168 complete hours', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 500000 * HOUR + 5000 });
+  const published = Array.from({ length: 400 }, (_, i) => ({ time: (500000 - 1 - i) * HOUR + 30, fundingRate: '0.00001' }));
+  const connector = { infoRequest: async ({ startTime, endTime }) => published.filter(r => r.time >= startTime && r.time <= endTime) };
+  const [btc] = await getFundingRatesWithHistory(connector, ['BTC'], [{ universe: [{ name: 'BTC' }] }, [{ funding: '0.00001' }]]);
+  assert.equal(btc.history?.count, 168, btc.historyError);
 });
 
 test('spot buy: old override cannot bypass freshness; stale or crossed REST books reject orders',async()=>{

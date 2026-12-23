@@ -35,8 +35,8 @@ Never run it (or `emergency-close.js`) from an agent session.
 
 ## Architecture
 
-- `bot.js`: orchestrator. Startup and startup cleanup, hourly `runCycle` (`scanMarkets`, `checkRebalance`, `openPosition`,
-  `closeAndReopen`), 2-minute `displayStatus` tick (ON HOLD and pending-recovery re-checks), shutdown.
+- `bot.js`: orchestrator. Startup, hourly `runCycle` (`scanMarkets`, `checkRebalance`, `openPosition`,
+  `closeAndReopen`), 2-minute `displayStatus` tick (re-checks ON HOLD, pending recovery and failed hedge repairs), shutdown.
 - `utils/recovery.js`: on-chain check of the managed exposure (`verifyPositionOnChain`), adoption of an existing pair,
   `reconcilePendingIntent`.
 - `utils/report.js`: the status screen's position part (`printPositionStatus`) and console colors.
@@ -47,23 +47,23 @@ Never run it (or `emergency-close.js`) from an agent session.
 - `utils/opportunity.js`: market data → filters → ranking (`findBestOpportunities`).
 - `utils/trade.js`: open/close with parallel PERP+SPOT orders, fill verification, cleanup of orphan legs.
 - `utils/positions.js`: on-chain PERP positions / SPOT balances (dust below `MIN_NOTIONAL_USD` = $10 is ignored everywhere).
-- `utils/hedge.js`: detect and fix imbalanced exposure (used at startup and after failed trades).
+- `utils/hedge.js`: detect and fix imbalanced exposure (every cycle, first one at startup; a rejected hedge closes the excess, an unknown outcome never does).
 - `utils/state.js`: persistent state (`BOT_STATE_FILE`, default `./bot-state.json`; Docker uses `./data/`; paper is always
   `./data-paper/`), including a
   `pendingIntent` written before every trade so a crash mid-trade is reconciled on restart.
-- `utils/risk.js`: config accessors (fees, fill ratio, mismatch limits, managed symbols, startup cleanup mode).
+- `utils/risk.js`: config accessors (fees, fill ratio, mismatch limits, managed symbols, order size limits).
 - `utils/paper-exchange.js`: `PaperConnector extends HyperliquidConnector` for `PAPER_TRADING=1`. Signed requests
   (`fetchJsonWithTimeout(exchangeUrl)`) are answered by a simulated account (exchange-style order checks, book-walk
   IOC fills, fees, isolated margin + liquidation, hourly funding replayed after outages, a simulated human who makes
   the transfer asked in `rebalance-status.json`, applied atomically after a 1 h operator response delay); user info queries are served from its ledger,
   anything else is live public data. Header documents every mechanic and assumption.
-- Market data: `funding.js` (current + 7d history), `volume.js` (`dayNtlVlm`, already USD), `spread.js`, `arbitrage.js`.
+- Market data: `funding.js` (current + 7d history), `volume.js` (`dayNtlVlm`, already USD), `spread.js` (bid-ask and PERP-SPOT basis).
 
 ## Decision Flow
 
 ```
-Startup: load state → verify position on-chain → reconcile pendingIntent → startup cleanup
-         (risk.startupCleanupMode: report-only | hedge-only | hedge-or-close)
+Startup: load state → first cycle
+Every cycle: reconcile pendingIntent → verify position on-chain → repair an imbalance (then no decision this cycle)
 
 Hourly cycle, holding position A:
   signal A = A's 7d average funding (even if A no longer passes the filters)
@@ -77,7 +77,8 @@ Before any open: free USDC split outside 50/50 ± bot.maxBalanceImbalancePercent
   ACTION_REQUIRED banner + <state dir>/rebalance-status.json; displayStatus re-checks every 2 min and resumes.
 
 Hourly cycle, flat:
-  filters: bid-ask spread <= 0.15%, PERP-SPOT basis <= 0.5%, 24h volume >= $75M, 7d avg funding >= 5% APY
+  filters: bid-ask spread <= 0.15%, PERP-SPOT basis <= 0.5%, 24h volume >= $75M, 7d avg funding >= 5% APY,
+           minimum order affordable (capitalPerLeg); two failed openings in 24 h skip the pair
   rank by 7d avg funding (ties within 0.01% APY → higher volume) → open best, or stay flat if none pass
 ```
 
@@ -131,7 +132,7 @@ cost = 2 × (perp fee + spot fee) + candidate perp + spot spread      (close-onl
 | `bot.maxBalanceImbalancePercent` | 10: hold for a manual transfer when \|PERP − SPOT\| > 10% of free USDC (derivation in `notes.rebalance`) |
 | `paper.*` | paper account start USDC per side, simulated transfer delay (paper only) |
 | `thresholds.*` | entry filters: volume, bid-ask spread, basis, minimum funding APY |
-| `risk.*` | fill ratio, hedge mismatch limits, `startupCleanupMode`, optional `managedSpotSymbols` |
+| `risk.*` | fill ratio, hedge mismatch limits, optional `managedSpotSymbols` |
 | `rateLimit.*` | concurrency and batch delay for market-data fetches only |
 
 `hyperliquid.env` (gitignored/dockerignored, read by the connector unless a wallet is passed explicitly): `wallet_address`,

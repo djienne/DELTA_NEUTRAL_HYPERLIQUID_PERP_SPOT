@@ -41,6 +41,7 @@ class HyperliquidConnector {
     this.maxOrderbookAgeMs = options.maxOrderbookAgeMs || 10000;
     this.infoTimeoutMs = options.infoTimeoutMs || 15000;
     this.orderTimeoutMs = options.orderTimeoutMs || 20000;
+    this.infoRetryDelayMs = options.infoRetryDelayMs ?? 1000;
 
     // Orderbook data cache
     this.orderbooks = new Map();
@@ -148,7 +149,17 @@ class HyperliquidConnector {
     }
   }
 
+  /** Public or account read. Repeated once on failure: a single 429/502 must not drop a pair from a scan or fail a recovery. */
   async infoRequest(payload, weight = 2) {
+    try {
+      return await this.infoRequestOnce(payload, weight);
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, this.infoRetryDelayMs));
+      return this.infoRequestOnce(payload, weight);
+    }
+  }
+
+  async infoRequestOnce(payload, weight) {
     if (this.marketDataHub && payload.type === 'l2Book') {
       const query = new URLSearchParams(Object.entries(payload).filter(([key]) => key !== 'type'));
       return await this.fetchJsonWithTimeout(`${this.marketDataHub}/book?${query}`, { method: 'GET' });
@@ -167,74 +178,20 @@ class HyperliquidConnector {
     });
   }
 
-  /**
-   * Update orderbook cache
-   */
-  updateOrderbook(data) {
-    const { coin, levels, time } = data;
-
-    if (!coin || !levels || levels.length < 2) {
-      return;
-    }
-
-    const [bids, asks] = levels;
-
-    // Extract best bid and ask
-    let bestBid = null;
-    let bestAsk = null;
-
-    if (bids && bids.length > 0) {
-      bestBid = {
-        price: parseFloat(bids[0].px),
-        size: parseFloat(bids[0].sz),
-        numOrders: bids[0].n
-      };
-    }
-
-    if (asks && asks.length > 0) {
-      bestAsk = {
-        price: parseFloat(asks[0].px),
-        size: parseFloat(asks[0].sz),
-        numOrders: asks[0].n
-      };
-    }
-
-    const orderbook = {
-      coin,
-      bestBid,
-      bestAsk,
-      bids,
-      asks,
+  /** Cache the best bid/ask of an l2Book reply ({coin, levels: [bids, asks], time}). */
+  updateOrderbook({ coin, levels, time }) {
+    if (!coin || !levels || levels.length < 2) return;
+    const [bid, ask] = levels.map(side => parseFloat(side?.[0]?.px) || null);
+    this.orderbooks.set(coin, {
+      coin, bid, ask, mid: bid && ask ? (bid + ask) / 2 : null,
       timestamp: time || Date.now(),  // exchange time
       receivedAt: Date.now()          // local time
-    };
-
-    this.orderbooks.set(coin, orderbook);
+    });
   }
 
-  /**
-   * Get bid and ask prices for a coin
-   */
+  /** Last cached {coin, bid, ask, mid, timestamp, receivedAt}, or null. Orders use getFreshBidAsk. */
   getBidAsk(coin) {
-    const orderbook = this.orderbooks.get(coin);
-
-    if (!orderbook) {
-      return null;
-    }
-    const bid = orderbook.bestBid?.price || null;
-    const ask = orderbook.bestAsk?.price || null;
-    const mid = bid && ask ? (bid + ask) / 2 : null;
-
-    return {
-      coin,
-      bid,
-      ask,
-      mid,
-      bidSize: orderbook.bestBid?.size || null,
-      askSize: orderbook.bestAsk?.size || null,
-      timestamp: orderbook.timestamp,
-      receivedAt: orderbook.receivedAt
-    };
+    return this.orderbooks.get(coin) ?? null;
   }
 
   /**
@@ -420,36 +377,11 @@ class HyperliquidConnector {
     // Size tick = 10^-szDecimals
     const sizeTick = Math.pow(10, -szDecimals);
 
-    // Scale UP by 10^szDecimals rather than dividing by a tiny tick, then strip the
-    // binary-representation tail before flooring.
-    //
-    // The old code did `numericSize / sizeTick` and floored the result. In IEEE-754
-    // that is wrong for a large fraction of exact lot sizes:
-    //
-    //     0.00123 / 1e-5  ===  122.99999999999999   -> floor 122 -> 0.00122
-    //     1234.56 * 100   ===  123455.99999999999   -> floor     -> 1234.55
-    //
-    // A scan of 120k exact lot sizes found ~22% shrink by one full tick this way,
-    // and every order path here passes sizeRoundingMode 'down'. The consequence was
-    // not just a slightly small order: closing 0.00122 of a 0.00123 position leaves
-    // a 0.00001 residual, the fill-ratio check fails, the retry tries to close the
-    // residual, and Hyperliquid rejects it as below the $10 minimum. The position
-    // becomes permanently un-closeable and every subsequent cycle repeats the
-    // failure.
-    //
-    // toPrecision(12) keeps far more significant digits than any real lot size
-    // needs while discarding the error tail, so exact values land on integers and
-    // genuinely fractional values are untouched.
+    // Scale up by 10^szDecimals (never divide by the tiny tick) and strip the binary tail: 0.00123 / 1e-5 is
+    // 122.99999999999999, which floors one lot short and leaves a residual below the $10 minimum: a position that can
+    // never be closed. 12 digits is far more than any real lot size needs.
     const units = Number((numericSize * Math.pow(10, szDecimals)).toPrecision(12));
-    let roundedUnits;
-    if (mode === 'down') {
-      roundedUnits = Math.floor(units);
-    } else if (mode === 'up') {
-      roundedUnits = Math.ceil(units);
-    } else {
-      roundedUnits = Math.round(units);
-    }
-
+    const roundedUnits = mode === 'down' ? Math.floor(units) : Math.round(units);
     const rounded = roundedUnits * sizeTick;
     if (rounded <= 0) {
       throw new Error(`Rounded size is zero for ${size} with szDecimals ${szDecimals}`);
@@ -755,7 +687,7 @@ class HyperliquidConnector {
    * Create order via REST API
    */
   async createOrderRest(action, nonce, context = {}) {
-    const result = await this.postAction(action, nonce, { unknownOnTimeout: true, context: { ...context, nonce, transport: 'rest' } });
+    const result = await this.postAction(action, nonce, { unknownOnTimeout: true, context: context });
     console.log('[Hyperliquid] Order placed via REST:', result);
     return result;
   }

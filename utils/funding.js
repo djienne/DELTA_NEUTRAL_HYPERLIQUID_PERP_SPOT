@@ -43,8 +43,10 @@ export async function getFundingRatesWithHistory(hyperliquid, symbols, [meta, as
     }
     const current = { symbol, fundingRate: parseFloat(funding), annualizedRate: parseFloat(funding) * 24 * 365 };
     try {
-      const endTime = Date.now();
-      const startTime = endTime - 7 * 24 * 60 * 60 * 1000;
+      // Seven days up to one minute past an hour, so exactly 168 published rows fall inside. A window ending now has 167
+      // in the seconds before the exchange publishes the hour's row, and an hourly cycle could hit that every time.
+      const endTime = Math.floor((Date.now() - 60000) / 3600000) * 3600000 + 60000;
+      const startTime = endTime - 7 * 24 * 3600000;
       const history = await hyperliquid.infoRequest({ type: 'fundingHistory', coin: symbol, startTime, endTime }, 20);
       validateFundingWindow(history, startTime, endTime, 7 * 24);
       const avgHourly = history.reduce((sum, h) => sum + parseFloat(h.fundingRate), 0) / history.length;

@@ -129,6 +129,14 @@ test('close retries remaining on-chain PERP exposure after rejected close reques
   assert.equal(hyperliquid.calls.filter(call => call.symbol === 'BTC' && call.side === 'buy').length, 2);
 });
 
+test('every close attempt is priced on a newly fetched book, never the cached one', async () => {
+  const hyperliquid = exchange();
+  const forced = []; const book = hyperliquid.getFreshBidAsk;
+  hyperliquid.getFreshBidAsk = async (coin, options) => { forced.push(options?.force === true); return book(coin); };
+  await closeDeltaNeutralPosition(hyperliquid, position, baseConfig);
+  assert.deepEqual(forced, [true, true]);
+});
+
 test('close sizes from on-chain balances and succeeds after a partial fill plus retry', async () => {
   // Spot buy fee was taken in UBTC, so the wallet holds less than the recorded fill
   const hyperliquid = exchange({ BTC: -1 }, { UBTC: 0.9993 });
