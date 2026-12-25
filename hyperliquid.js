@@ -28,7 +28,8 @@ class HyperliquidConnector {
     const creds = options.wallet === undefined && fs.existsSync(CREDENTIALS_FILE)
       ? dotenv.parse(fs.readFileSync(CREDENTIALS_FILE))
       : {};
-    this.wallet = options.wallet !== undefined ? options.wallet : creds.wallet_address;
+    // The Hyperliquid site copies a sub-account address as HL:0x...; the API wants it without HL:
+    this.wallet = options.wallet !== undefined ? options.wallet : creds.wallet_address?.replace(/^HL:/i, '');
     this.privateKey = options.privateKey !== undefined ? options.privateKey : creds.private_key;
     this.vaultAddress = options.vaultAddress ?? (creds.is_vault?.toLowerCase() === 'true' ? this.wallet : null);
     this.fetch = options.fetch || fetch;

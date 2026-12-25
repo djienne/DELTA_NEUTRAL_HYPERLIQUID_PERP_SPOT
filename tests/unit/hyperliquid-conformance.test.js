@@ -77,7 +77,7 @@ test('signAction gives the official SDK signature on mainnet, with and without a
 test('is_vault=true in hyperliquid.env signs orders and leverage for the sub-account', async () => {
   const subAccount = '0x00000000000000000000000000000000000000ab';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hl-env-'));
-  fs.writeFileSync(path.join(dir, 'hyperliquid.env'), `wallet_address=${subAccount}
+  fs.writeFileSync(path.join(dir, 'hyperliquid.env'), `wallet_address=HL:${subAccount}
 private_key=0x${'1'.repeat(64)}
 is_vault=True
 `);
