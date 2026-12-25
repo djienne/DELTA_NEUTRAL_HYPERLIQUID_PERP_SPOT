@@ -8,7 +8,7 @@ import { walkBook } from '../../utils/spread.js';
 import { resizePosition } from '../../utils/resize.js';
 import { autoHedgeAll } from '../../utils/hedge.js';
 import { openDeltaNeutralPosition, closeDeltaNeutralPosition } from '../../utils/trade.js';
-import { getBalances, rebalanceNeeded } from '../../utils/balance.js';
+import { balanceAccounts } from '../../utils/balance.js';
 import { addIsolatedMargin } from '../../utils/leverage.js';
 
 const HOUR = 3600000;
@@ -18,8 +18,7 @@ const config = {
   trading: { minOrderSizeUSD: { BTC: 20 }, balanceUtilizationPercent: 95, maxSlippagePercent: 5, takerFeeRate: 0.00045, spotTakerFeeRate: 0.0007 },
   thresholds: { maxSpreadPercent: 0.25 },
   risk: { minFillRatio: 0.999, maxHedgeMismatchPercent: 10 },
-  bot: { maxBalanceImbalancePercent: 10 },
-  paper: { startPerpUSDC: 500, startSpotUSDC: 500, transferDelayMinutes: 60 }
+  paper: { startPerpUSDC: 500, startSpotUSDC: 500 }
 };
 
 const dirs = [];
@@ -41,7 +40,7 @@ function makePaper(market = {}, paperConfig = config) {
     const data = {
       meta: { universe: [{ name: 'BTC', szDecimals: 5, maxLeverage: 40 }] },
       spotMeta: {
-        tokens: [{ name: 'USDC', index: 0, szDecimals: 8, weiDecimals: 8 }, { name: 'UBTC', index: 1, szDecimals: 5, weiDecimals: 10 }],
+        tokens: [{ name: 'USDC', index: 0, szDecimals: 8, weiDecimals: 8, tokenId: '0x6d1e' }, { name: 'UBTC', index: 1, szDecimals: 5, weiDecimals: 10 }],
         universe: [{ name: '@142', tokens: [1, 0], index: 142 }]
       },
       allMids: m.mids,
@@ -98,8 +97,7 @@ test('resize: after a 30% move either way the pair is back to full size at 1x ma
     const held = await heldAfterMove(price), { paper } = held, L = paper.ledger;
     const before = held.equity();
     assert.equal(await held.resize(false), true, `${price}: needs the transfer`);
-    const half = (L.perpUSDC - L.spotUSDC) / 2;                      // the transfer rebalance-status.json asks for
-    paper.mutate(l => { l.perpUSDC -= half; l.spotUSDC += half; });
+    await balanceAccounts(paper, 2, 0);
     assert.equal(await held.resize(true), false, `${price}: done`);
 
     const { szi, entryPx, margin } = L.positions.BTC, equity = held.equity();
@@ -229,16 +227,6 @@ test('outage liquidation: a candle high above the 1x short liquidation price rem
   assert.ok(paper.ledger.pendingFunding.every(f => f.hour <= h));
 });
 
-test('a transfer landing while the bot reads its balances never shows money in both accounts', async () => {
-  const { paper } = makePaper();
-  await paper.loadMeta();
-  const now = Date.now();
-  paper.mutate(L => { L.perpUSDC = 400; L.spotUSDC = 600; L.transfers.push({ amount: 100, to: 'perp', startedAt: now, eta: now }); });
-  const allMids = paper.getAllMids.bind(paper);
-  paper.getAllMids = async () => { const mids = await allMids(); paper.mutate(L => paper.landTransfers(L, now)); return mids; };
-  assert.equal((await getBalances(paper)).totalBalance, 1000);
-});
-
 test('equity: a spot book without a mid is valued at the perp mid, not at zero', async () => {
   const { paper } = makePaper();
   await paper.loadMeta();
@@ -246,39 +234,38 @@ test('equity: a spot book without a mid is valued at the perp mid, not at zero',
   assert.equal(paper.equity({ BTC: '100' }).equity, 1000);
 });
 
-test('simulated manual transfer: does what rebalance-status.json asks, one at a time; lands once after the delay, survives a restart, counts in equity', async () => {
-  const { paper, dir } = makePaper();
-  const mids = { BTC: '100', '@142': '100' };
-  const now = Date.now();
-  const ask = (direction, amountUSDC, updated = now) => fs.writeFileSync(path.join(dir, 'rebalance-status.json'),
-    JSON.stringify({ rebalanceNeeded: !!direction, direction, amountUSDC, updated: new Date(updated).toISOString() }));
+test('PERP/SPOT balancing: exact amounts, signed for this account only; a failed or invisible transfer throws', async () => {
+  const { paper } = makePaper();
+  const free = () => [paper.ledger.perpUSDC, paper.ledger.spotUSDC].map(x => +x.toFixed(6));
+  let body;
+  const send = paper.fetchJsonWithTimeout.bind(paper);
+  paper.fetchJsonWithTimeout = (url, init, options) => {
+    if (url === paper.exchangeUrl) body = JSON.parse(init.body);
+    return send(url, init, options);
+  };
+  assert.equal((await balanceAccounts(paper, 2, 0)).totalBalance, 1000);
+  assert.equal(body, undefined);  // even: nothing sent
 
-  paper.mutate(L => { L.perpUSDC = 400; L.spotUSDC = 600; });
-  assert.deepEqual(paper.mutate(L => paper.operator(L, now)), []);  // no request file yet
-  ask(null, 0);
-  assert.deepEqual(paper.mutate(L => paper.operator(L, now)), []);  // status OK
+  paper.mutate(L => { L.perpUSDC = 400.127; L.spotUSDC = 600; });
+  assert.equal((await balanceAccounts(paper, 2, 0)).perpBalance.toFixed(3), '500.057');
+  assert.deepEqual(free(), [500.057, 500.07]);  // whole cents move
 
-  ask('SPOT_TO_PERP', 100);
-  const started = paper.mutate(L => paper.operator(L, now));
-  assert.equal(started[0].amount, 100);
-  assert.equal(paper.ledger.spotUSDC, 600);
-  assert.equal(rebalanceNeeded(await getBalances(paper), 10).onHold, true);  // operator has not acted: bot sees 400 / 600, holds
-  assert.equal(paper.equity(mids).equity, 1000);                  // no fake drawdown
-  assert.deepEqual(paper.mutate(L => paper.operator(L, now)), []);  // one transfer at a time
+  // The field order is part of the signature. Both ends are this account; a sub-account is named only inside the action.
+  const me = paper.wallet.toLowerCase();
+  const wire = fromSubAccount => JSON.stringify({ type: 'agentSendAsset', destination: me, sourceDex: 'spot', destinationDex: '',
+    token: 'USDC:0x6d1e', amount: '99.93', fromSubAccount, nonce: body.nonce });
+  assert.equal(JSON.stringify(body.action), wire(''));
+  paper.vaultAddress = paper.wallet;
+  await paper.transferUsdc(99.93, false);
+  assert.equal(JSON.stringify(body.action), wire(me));
+  assert.equal(body.vaultAddress, undefined);
 
-  const reloaded = new PaperConnector(config, { dir, fetch: paper.fetch });  // restart: the pending transfer survives
-  assert.equal(reloaded.equity(mids).pendingOperatorTransfer, true);
-  reloaded.mutate(L => reloaded.landTransfers(L, now + 59 * MINUTE));
-  assert.equal(reloaded.ledger.perpUSDC, 400);
-  reloaded.mutate(L => reloaded.landTransfers(L, now + 60 * MINUTE));
-  reloaded.mutate(L => reloaded.landTransfers(L, now + 61 * MINUTE));  // settles once
-  assert.deepEqual([reloaded.ledger.perpUSDC, reloaded.ledger.spotUSDC, reloaded.equity(mids).equity], [500, 500, 1000]);
-  assert.equal(reloaded.equity(mids).pendingOperatorTransfer, false);
-  assert.deepEqual(reloaded.mutate(L => reloaded.operator(L, now + 60 * MINUTE)), []);  // request older than the landing: stale
-
-  reloaded.mutate(L => { L.spotUSDC = 50; });
-  ask('SPOT_TO_PERP', 100, now + 61 * MINUTE);                    // a new request, more than the source holds
-  assert.equal(reloaded.mutate(L => reloaded.operator(L, now + 61 * MINUTE))[0].amount, 50);
+  const before = free();
+  await assert.rejects(paper.transferUsdc(9999, true), /9999.00 USDC from PERP to SPOT refused.*Insufficient/);
+  assert.deepEqual(free(), before);
+  paper.mutate(L => { L.perpUSDC = 900; L.spotUSDC = 100; });
+  paper.transferUsdc = async () => {};  // accepted, but the balances do not move
+  await assert.rejects(balanceAccounts(paper, 2, 0), /does not show/);
 });
 
 test('connect() twice does not duplicate the paper ticker; disconnect() stops it', async () => {

@@ -1,6 +1,6 @@
 import HyperliquidConnector from './hyperliquid.js';
-import { loadState, saveState, hasPosition, getCurrentPosition, recordPosition, closePosition as closePositionState, canClosePosition, getPositionAge, formatPosition, getHistoryStats, setPendingIntent, clearPendingIntent, getStateFilePath, writeJsonAtomic } from './utils/state.js';
-import { getBalances, rebalanceNeeded } from './utils/balance.js';
+import { loadState, saveState, hasPosition, getCurrentPosition, recordPosition, closePosition as closePositionState, canClosePosition, getPositionAge, formatPosition, getHistoryStats, setPendingIntent, clearPendingIntent } from './utils/state.js';
+import { balanceAccounts, getBalances } from './utils/balance.js';
 import { findBestOpportunities } from './utils/opportunity.js';
 import { openDeltaNeutralPosition, closeDeltaNeutralPosition } from './utils/trade.js';
 import { logStatistics, formatMarketTable } from './utils/statistics.js';
@@ -13,7 +13,6 @@ import { perpToSpot } from './utils/symbols.js';
 import { verifyPositionOnChain, confirmNoManagedExposure, adoptOnChainPair, managedScope, reconcilePendingIntent } from './utils/recovery.js';
 import { colors, formatKnown, printPositionStatus } from './utils/report.js';
 import fs from 'fs';
-import path from 'path';
 import { pathToFileURL } from 'url';
 
 /**
@@ -45,9 +44,9 @@ const MIN_HOLD_TIME_MS = process.env.MIN_HOLD_TIME_MS
   : (config.bot?.minHoldTimeDays ?? 7) * 24 * 60 * 60 * 1000;  // Default: 7 days (= 7d funding window)
 const STATS_LOG_INTERVAL = 6;  // Log statistics every N cycles (6 cycles = 6 hours)
 const STATUS_DISPLAY_INTERVAL_MS = 2 * 60 * 1000;  // 2 minutes
-// Before opening, the free USDC split must satisfy |PERP - SPOT| / (PERP + SPOT) <= this (10 = 50/50 +-5 points).
-// Otherwise the bot is ON HOLD and asks for a manual transfer (an API key cannot move funds). Derivation: config notes.rebalance.
-const MAX_BALANCE_IMBALANCE_PERCENT = config.bot?.maxBalanceImbalancePercent ?? 10;
+// Before opening, USDC moves between PERP and SPOT if |PERP - SPOT| / (PERP + SPOT) of the free USDC exceeds this
+// (transfers are free: it only avoids moving cents).
+const MAX_BALANCE_IMBALANCE_PERCENT = 2;
 
 // Global state
 let state = null;
@@ -58,10 +57,10 @@ let cycleInterval = null;
 let statusInterval = null;
 let activeCyclePromise = null;
 let shutdownRequested = false;
-let rebalanceHold = null;  // { since } while ON HOLD waiting for a manual PERP<->SPOT transfer
+let rebalanceHold = false; // ON HOLD: a needed PERP<->SPOT transfer failed, retried every status tick
 const openFailures = new Map();  // symbol -> times of its failed openings, see canRetryOpen
 let repairPending = false; // a hedge repair of an unbalanced position failed: retried every status tick, not only hourly
-let resizing = false;      // a resize has started and waits for a transfer or a retry (utils/resize.js)
+let resizing = false;      // a resize has started and is not finished (utils/resize.js)
 let lastAnalysis = null;   // the last hourly market scan (findBestOpportunities + time), shown by displayStatus
 
 function timestamp() {
@@ -120,7 +119,7 @@ async function runCycle() {
     console.error('[Bot] Pending recovery unresolved; discretionary trading blocked');
     return;
   }
-  repairPending = false;
+  repairPending = rebalanceHold = false;
   cycleCount++;
 
   console.log('='.repeat(80));
@@ -170,10 +169,13 @@ async function runCycle() {
       } else {
         // Undo what a price move did to the legs' size and the short's margin. If an order fails, the status tick retries.
         repairPending = true;
-        resizing = await resizePosition(hyperliquid, position, config, { resuming: resizing,
-          save: resized => { position = resized; state = { ...state, position }; saveState(state); } });
+        const resize = async () => {
+          resizing = await resizePosition(hyperliquid, position, config, { resuming: resizing,
+            save: resized => { position = resized; state = { ...state, position }; saveState(state); } });
+        };
+        await resize();
+        if (resizing && await balanceOrHold()) await resize();
         repairPending = false;
-        if (resizing || rebalanceHold) await checkRebalance(resizing);
 
         // Check if we should close position
         const age = getPositionAge(position);
@@ -288,7 +290,7 @@ function canRetryOpen(symbol) {
 
 /**
  * USD one leg of the next position can use: the held leg's entry value (a hedged account keeps its size), or when flat
- * the smaller side at the most uneven split checkRebalance still trades (beyond it, the transfer restores 50/50).
+ * the smaller side at the most uneven split balanceOrHold leaves.
  */
 async function capitalPerLeg(held) {
   if (held) return held.positionValue ?? Infinity;
@@ -297,53 +299,18 @@ async function capitalPerLeg(held) {
 }
 
 /**
- * Check the free PERP/SPOT USDC split. If it is off by more than MAX_BALANCE_IMBALANCE_PERCENT, the bot is ON HOLD
- * (no trade, no exposure; a held position stays and waits to be resized) until the user moves USDC by hand. The verdict is
- * written to rebalance-status.json next to the state file, so "is a rebalance needed?" can be answered without reading logs.
- * needed = false withdraws a request (the price came back before the transfer).
- * @returns {Promise<Object>} { balances, onHold }
+ * Bring the free USDC back to 50/50 between PERP and SPOT. If that fails the bot is ON HOLD (null): it opens nothing, keeps a
+ * held position, and tries again every status tick.
  */
-async function checkRebalance(needed = true) {
-  const balances = await getBalances(hyperliquid);
-  const { perpBalance, spotBalance } = balances;
-  const { imbalancePercent, onHold: uneven, amount, fromPerpToSpot } = rebalanceNeeded(balances, MAX_BALANCE_IMBALANCE_PERCENT);
-  const onHold = needed && uneven;
-  rebalanceHold = onHold ? (rebalanceHold || { since: new Date().toISOString() }) : null;
-
-  const action = onHold
-    ? `Transfer ${amount.toFixed(2)} USDC from ${fromPerpToSpot ? 'PERP to SPOT' : 'SPOT to PERP'} ` +
-      `(Hyperliquid UI, account ${hyperliquid.wallet})`
-    : 'none';
-  const waiting = hasPosition(state) ? 'keeps its position, resized when the transfer arrives'
-    : 'ON HOLD: no trades, no exposure until the transfer arrives';
-  const statusFile = path.join(path.dirname(getStateFilePath()), 'rebalance-status.json');
+async function balanceOrHold() {
   try {
-    writeJsonAtomic(statusFile, {
-      rebalanceNeeded: onHold,
-      status: onHold ? 'ACTION_REQUIRED' : 'OK',
-      action,
-      bot: onHold ? waiting : 'balanced, trading normally',
-      direction: onHold ? (fromPerpToSpot ? 'PERP_TO_SPOT' : 'SPOT_TO_PERP') : null,
-      amountUSDC: onHold ? Number(amount.toFixed(2)) : 0,
-      perpUSDC: Number(perpBalance.toFixed(2)),
-      spotUSDC: Number(spotBalance.toFixed(2)),
-      imbalancePercent: Number(imbalancePercent.toFixed(1)),
-      maxImbalancePercent: MAX_BALANCE_IMBALANCE_PERCENT,
-      since: rebalanceHold?.since ?? null,
-      updated: new Date().toISOString()
-    });
+    return await balanceAccounts(hyperliquid, MAX_BALANCE_IMBALANCE_PERCENT);
   } catch (error) {
-    console.error(`${timestamp()} [Bot] Could not write ${statusFile}: ${error.message}`);
+    rebalanceHold = true;
+    console.error(`${timestamp()} ⚠️  ACTION REQUIRED, bot ON HOLD: PERP and SPOT USDC not balanced: ${error.message}. Retrying ` +
+      `every 2 minutes; a transfer made in the Hyperliquid UI (account ${hyperliquid.wallet}) also ends the hold`);
+    return null;
   }
-
-  if (onHold) {
-    console.log('!'.repeat(80));
-    console.log(`${timestamp()} ⚠️  ACTION REQUIRED: ${action}`);
-    console.log(`   PERP $${perpBalance.toFixed(2)} | SPOT $${spotBalance.toFixed(2)}: split is off by more than ` +
-      `${MAX_BALANCE_IMBALANCE_PERCENT}%. Bot ${waiting}; resumes automatically.`);
-    console.log('!'.repeat(80));
-  }
-  return { balances, onHold };
 }
 
 /**
@@ -353,10 +320,8 @@ async function checkRebalance(needed = true) {
 async function openPosition(opportunity, reason) {
   if (shutdownRequested) return;
   if ((await verifyPositionOnChain(hyperliquid, state)).status !== 'none') throw new Error('Managed exposure blocks a new opening');
-  const balanceReport = await checkRebalance();
-  if (balanceReport.onHold) {
-    return;
-  }
+  const balances = await balanceOrHold();
+  if (!balances) return;
 
   console.log(`${timestamp()} [4/6] Opening Delta-Neutral Position for ${opportunity.symbol} (${reason})...`);
   state = setPendingIntent(state, {
@@ -369,7 +334,7 @@ async function openPosition(opportunity, reason) {
   saveState(state);
 
   try {
-    const result = await openDeltaNeutralPosition(hyperliquid, opportunity, balanceReport.balances, config, { verbose: true });
+    const result = await openDeltaNeutralPosition(hyperliquid, opportunity, balances, config, { verbose: true });
     if (result.success) {
       console.log(`${timestamp()} [5/6] ✅ Opened ${result.symbol}: SHORT ${result.perpSize} PERP @ $${formatPrice(result.perpEntryPrice)}, ` +
         `LONG ${result.spotSize} SPOT @ $${formatPrice(result.spotEntryPrice)}, value $${formatKnown(result.positionValue)}, ` +
@@ -427,16 +392,8 @@ async function displayStatus() {
   console.log(`${colors.bright}${colors.cyan}📊 Bot Status${PAPER ? ' [PAPER TRADING]' : ''}${colors.reset} - ${colors.dim}${now.toLocaleString()}${colors.reset}`);
   console.log(colors.dim + '─'.repeat(80) + colors.reset);
 
-  // ON HOLD: re-check every status tick so the bot resumes within ~2 minutes of the manual transfer landing
-  if (rebalanceHold && !isRunning) {
-    if (!(await checkRebalance()).onHold) {
-      console.log(`${timestamp()} ✅ Transfer received, PERP/SPOT balanced: resuming now`);
-      await runGuardedCycle();
-    }
-  }
-
-  // Unresolved recovery or hedge repair (e.g. a transient error): retry every status tick, not only hourly
-  if ((state?.pendingIntent || repairPending) && !isRunning) {
+  // Unresolved recovery, hedge repair or transfer (e.g. a transient error): retry every status tick, not only hourly
+  if ((state?.pendingIntent || repairPending || rebalanceHold) && !isRunning) {
     await runGuardedCycle();
   }
 

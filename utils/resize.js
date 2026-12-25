@@ -2,7 +2,8 @@
  * Keep a held pair at its opening proportions: each leg 95% of half the equity, the short's margin at 1x. A price move changes
  * both, and a rise eats the margin: a 1x short is liquidated at about +71% (PURR), +90% (HYPE) or +98% (BTC).
  * Both legs always change by the same amount and every step starts from a new account read, so an interrupted resize leaves a
- * hedged pair, and the next cycle finishes it. It uses the free USDC of each side; bot.js asks for the transfer when that is short.
+ * hedged pair, and the next cycle finishes it. It uses the free USDC of each side: when
+ * one side is short, bot.js moves USDC to it and calls again.
  */
 import { addIsolatedMargin } from './leverage.js';
 import { getBalances } from './balance.js';
@@ -67,7 +68,7 @@ async function tradeBothLegs(hyperliquid, position, config, pair, usd) {
 /**
  * Resize `position` once the price has moved it by config.risk.resizeMovePercent, or go on if `resuming`. save(position) is
  * called after each trade. A failed order throws: the hedge check of the next cycle repairs the legs.
- * @returns {Promise<boolean>} true while the pair is still off (it needs a PERP<->SPOT transfer)
+ * @returns {Promise<boolean>} true while the pair is still off (its free USDC is on the wrong side)
  */
 export async function resizePosition(hyperliquid, position, config, { resuming = false, save }) {
   let pair = await readPair(hyperliquid, position, config);

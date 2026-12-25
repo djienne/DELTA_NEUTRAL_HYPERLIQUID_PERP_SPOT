@@ -59,13 +59,14 @@ test('exposure below the $10 order minimum is ignored as untradeable dust', asyn
   assert.equal(spots[0].valueUSD, 50);
 });
 
-test('rebalance hold threshold: maxBalanceImbalancePercent 10 = 50/50 +-5 points', () => {
+test('rebalance threshold: 10% = 50/50 +-5 points, and at least 1 USDC to move', () => {
   const split = perp => ({ perpBalance: perp, spotBalance: 100 - perp, totalBalance: 100 });
-  assert.equal(rebalanceNeeded(split(44), 10).onHold, true);   // 12% imbalance: ON HOLD
-  assert.equal(rebalanceNeeded(split(56), 10).onHold, true);
-  assert.equal(rebalanceNeeded(split(46), 10).onHold, false);  // 8% imbalance: trade
-  assert.equal(rebalanceNeeded(split(54), 10).onHold, false);
+  assert.equal(rebalanceNeeded(split(44), 10).uneven, true);   // 12% imbalance
+  assert.equal(rebalanceNeeded(split(56), 10).uneven, true);
+  assert.equal(rebalanceNeeded(split(46), 10).uneven, false);  // 8% imbalance
+  assert.equal(rebalanceNeeded(split(54), 10).uneven, false);
   const ask = rebalanceNeeded(split(44), 10);                  // the transfer that restores 50/50
   assert.equal(ask.amount, 6); assert.equal(ask.fromPerpToSpot, false);
-  assert.equal(rebalanceNeeded({ perpBalance: 0, spotBalance: 0, totalBalance: 0 }, 10).onHold, false);
+  assert.equal(rebalanceNeeded({ perpBalance: 0, spotBalance: 0, totalBalance: 0 }, 10).uneven, false);
+  assert.equal(rebalanceNeeded({ perpBalance: 0, spotBalance: 1.9, totalBalance: 1.9 }, 10).uneven, false);
 });

@@ -104,7 +104,6 @@ def main():
 
     # ---- time use, from the 15-min snapshots (gaps while the PC is off are simply not counted)
     in_mkt = [s for s in snaps if s['positions']]
-    waiting = [s for s in snaps if not s['positions'] and s.get('pendingOperatorTransfer')]
     util = [sum(abs(p['szi']) * p['mark'] for p in s['positions'].values()) / s['equity'] for s in in_mkt]
 
     # ---- risk: drawdown on the equity curve, daily Sharpe
@@ -141,8 +140,7 @@ def main():
     print(f'Paper trading stats  ({d}, {ts(start["t"])} -> {ts(last["t"])}, {days:.1f} days)')
     apr = f'   APR {net / start_cap / days * 365 * 100:+.1f}%' if days >= 1 else ''
     print(f'Equity  start {start_cap:.2f}   now {last["equity"]:.2f}   net {s(net)} ({net / start_cap * 100:+.2f}%){apr}')
-    print(f'        time: in market {len(in_mkt) / len(snaps):.0%} | waiting for a transfer {len(waiting) / len(snaps):.0%}'
-          f' | flat {1 - (len(in_mkt) + len(waiting)) / len(snaps):.0%}')
+    print(f'        time: in market {len(in_mkt) / len(snaps):.0%} | flat {1 - len(in_mkt) / len(snaps):.0%}')
     print('\nPnL decomposition (USDC, marked at the last snapshot)')
     for label, v in [('Funding', tot['funding']), ('Perp fees', -tot['perp_fee']), ('Spot fees', -tot['spot_fee']),
                      ('Price / basis', tot['price']), ('  of which spread + slippage vs mid', -tot['slippage']),
@@ -168,8 +166,7 @@ def main():
     unavailable = sum(p.get('accountingComplete') is False or p.get('totalPnl') is None for p in history)
     print(f'  Closed positions with unavailable bot PnL: {unavailable} (event-based equity above is separate)')
     if transfers:
-        waits = [e['t'] - e['startedAt'] for e in transfers]
-        print(f'  Simulated manual transfers: {len(transfers)}, {sum(e["amount"] for e in transfers):.2f} USDC, mean wait {dur(statistics.mean(waits))}')
+        print(f'  PERP <-> SPOT transfers: {len(transfers)}, {sum(e["amount"] for e in transfers):.2f} USDC')
     if fund_n:
         print(f'  Funding hours {fund_n}: {fund_pos / fund_n:.0%} positive; realized funding APR on perp notional '
               f'{tot["funding"] / fund_notional * 24 * 365 * 100:.1f}%')

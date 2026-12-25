@@ -25,10 +25,7 @@
  *  - Outages / PC off: the exchange keeps paying funding and can liquidate. On restart the missed hours are replayed
  *    from public history (funding exactly once: marker and credits are written in the same atomic ledger write), and
  *    liquidation is scanned first, before any bot order is simulated or account state is served.
- *  - Manual PERP<->SPOT transfer (the live API key cannot transfer): a simulated human reads the bot's request in
- *    rebalance-status.json, the file a live user reads, and makes that transfer, one at a time. The operator acts
- *    after paper.transferDelayMinutes, then debit and credit happen atomically. Until then both
- *    balances stay unchanged and the bot stays on hold.
+ *  - PERP<->SPOT transfer (agentSendAsset): free USDC changes side at once, without a fee (measured live 2026-12-25).
  *
  * Known limitations: own orders do not move the book; oracle price proxied by candles; whether spot buys are checked
  * at the limit price is unverified (logged as `would_reject_strict` instead of rejecting); whether the $10 minimum uses
@@ -113,7 +110,6 @@ export function newLedger(config, now = Date.now()) {
     spotTokens: {},                                   // token name -> amount
     positions: {},                                    // perp coin -> {szi, entryPx, margin, leverage}
     leverage: {},                                     // perp coin -> {type, value}
-    transfers: [],                                    // {amount, to, startedAt, eta}: operator transfers not yet made
     lastBoundaryHour: Math.floor(now / HOUR),
     pendingFunding: [],                               // {hour, coin, szi} awaiting the published rate
     funding: [],                                      // paid rows, served as userFunding (last 90 days kept)
@@ -134,11 +130,9 @@ export class PaperConnector extends HyperliquidConnector {
     this.restRateLimiter.maxRequests = 400;
 
     this.fees = getTakerFees(config);
-    this.transferDelayMs = (config.paper?.transferDelayMinutes ?? 60) * MINUTE;
     const dir = options.dir ?? path.dirname(getStateFilePath());
     this.ledgerFile = path.join(dir, 'paper-ledger.json');
     this.eventsFile = path.join(dir, 'events.jsonl');
-    this.statusFile = path.join(dir, 'rebalance-status.json');  // written by bot.js checkRebalance
 
     if (fs.existsSync(this.ledgerFile)) {
       this.ledger = JSON.parse(fs.readFileSync(this.ledgerFile, 'utf8'));  // corrupt -> throw, never reset capital
@@ -146,7 +140,7 @@ export class PaperConnector extends HyperliquidConnector {
       this.ledger = newLedger(config);
       writeJsonAtomic(this.ledgerFile, this.ledger);
       this.event({ type: 'start', perpUSDC: this.ledger.perpUSDC, spotUSDC: this.ledger.spotUSDC,
-        fees: this.fees, transferDelayMinutes: this.transferDelayMs / MINUTE });
+        fees: this.fees });
     }
     this.lastCatchUp = 0;
     this.lastEquityAt = 0;
@@ -188,7 +182,7 @@ export class PaperConnector extends HyperliquidConnector {
     this.ticker = null;
   }
 
-  /** Every minute; never throws. Replays funding/liquidations, lands transfers, plays the operator, logs equity. */
+  /** Every minute; never throws. Replays funding/liquidations, logs equity. */
   async tick() {
     if (this.ticking) return;
     this.ticking = true;
@@ -200,8 +194,6 @@ export class PaperConnector extends HyperliquidConnector {
         await this.ensureCaughtUp(true);
       }
       const mids = await this.getAllMids();
-      const events = this.mutate(L => [...this.landTransfers(L, now), ...this.operator(L, now)]);
-      events.forEach(e => this.event(e));
       if (now - this.lastEquityAt >= 15 * MINUTE) {
         this.lastEquityAt = now;
         this.event({ type: 'equity', ...this.equity(mids) });
@@ -293,40 +285,6 @@ export class PaperConnector extends HyperliquidConnector {
     }
   }
 
-  landTransfers(L, now) {
-    const landed = L.transfers.filter(t => t.eta <= now);
-    L.transfers = L.transfers.filter(t => t.eta > now);
-    for (const t of landed) {
-      const source = t.to === 'perp' ? 'spotUSDC' : 'perpUSDC';
-      t.amount = Math.max(0, Math.min(t.amount, L[source]));
-      L[source] -= t.amount;
-      if (t.to === 'perp') L.perpUSDC += t.amount; else L.spotUSDC += t.amount;
-      L.lastTransferLanded = now;
-    }
-    return landed.map(t => ({ type: 'transfer_done', amount: t.amount, to: t.to, startedAt: t.startedAt }));
-  }
-
-  /**
-   * Simulated human: makes the transfer the bot asks for in rebalance-status.json, one at a time. A request written
-   * before the last transfer landed is stale (the bot re-checks within 2 minutes and writes a new one or OK).
-   */
-  operator(L, now) {
-    let ask;
-    try {
-      ask = JSON.parse(fs.readFileSync(this.statusFile, 'utf8'));
-    } catch {
-      return [];  // no request yet (or being written)
-    }
-    if (!ask.rebalanceNeeded || L.transfers.length || !(Date.parse(ask.updated) > (L.lastTransferLanded ?? 0))) return [];
-
-    const to = ask.direction === 'PERP_TO_SPOT' ? 'spot' : 'perp';
-    const amount = truncate(Math.min(ask.amountUSDC, to === 'spot' ? L.perpUSDC : L.spotUSDC), USDC_DECIMALS);
-    if (!(amount > 0)) return [];
-    L.transfers.push({ amount, to, startedAt: now, eta: now + this.transferDelayMs });
-    console.log(`[Paper] Simulated operator will transfer ${amount.toFixed(2)} USDC to ${to.toUpperCase()} in ${this.transferDelayMs / MINUTE} min`);
-    return [{ type: 'transfer_start', amount, to, eta: now + this.transferDelayMs }];
-  }
-
   equity(mids) {
     const L = this.ledger;
     let perp = L.perpUSDC;
@@ -343,8 +301,7 @@ export class PaperConnector extends HyperliquidConnector {
       spot += amt * mid;
       tokens[token] = { amount: amt, mid };
     }
-    return { equity: perp + spot, perp, spot, pendingOperatorTransfer: L.transfers.length > 0,
-      perpUSDC: L.perpUSDC, spotUSDC: L.spotUSDC, positions, tokens };
+    return { equity: perp + spot, perp, spot, perpUSDC: L.perpUSDC, spotUSDC: L.spotUSDC, positions, tokens };
   }
 
   // ---------------------------------------------------------------- simulated exchange endpoints
@@ -378,6 +335,19 @@ export class PaperConnector extends HyperliquidConnector {
       });
       this.event({ type: 'margin', coin, usd, refused });
       return refused ? { status: 'err', response: refused } : { status: 'ok', response: { type: 'default' } };
+    }
+    if (action.type === 'agentSendAsset') {
+      const amount = +action.amount, to = action.destinationDex === 'spot' ? 'spot' : 'perp';
+      const [source, target] = to === 'spot' ? ['perpUSDC', 'spotUSDC'] : ['spotUSDC', 'perpUSDC'];
+      const done = this.mutate(L => {
+        if (!(amount > 0 && amount <= L[source])) return false;
+        L[source] -= amount;
+        L[target] += amount;
+        return true;
+      });
+      if (!done) return { status: 'err', response: 'Insufficient balance for transfer.' };
+      this.event({ type: 'transfer_done', amount, to });
+      return { status: 'ok', response: { type: 'default' } };
     }
     if (action.type !== 'order') {
       return { status: 'err', response: `[Paper] action ${action.type} is not simulated` };
@@ -488,8 +458,6 @@ export class PaperConnector extends HyperliquidConnector {
   async perpState() {
     await this.ensureCaughtUp();
     const L = this.ledger;
-    // Flat: no request, so this and spotState read the ledger at the same instant. A transfer landing between the two
-    // reads (getBalances) would look like an imbalance and make the simulated operator move the money again.
     const mids = Object.keys(L.positions).length ? await this.getAllMids() : {};
     let accountValue = L.perpUSDC;
     let ntl = 0;

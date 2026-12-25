@@ -35,8 +35,8 @@ Never run it (or `emergency-close.js`) from an agent session.
 
 ## Architecture
 
-- `bot.js`: orchestrator. Startup, hourly `runCycle` (`scanMarkets`, `checkRebalance`, `openPosition`,
-  `closeAndReopen`), 2-minute `displayStatus` tick (re-checks ON HOLD, pending recovery and failed hedge repairs), shutdown.
+- `bot.js`: orchestrator. Startup, hourly `runCycle` (`scanMarkets`, `balanceOrHold`, `openPosition`,
+  `closeAndReopen`), 2-minute `displayStatus` tick (retries failed transfers, pending recovery and failed hedge repairs), shutdown.
 - `utils/recovery.js`: on-chain check of the managed exposure (`verifyPositionOnChain`), adoption of an existing pair,
   `reconcilePendingIntent`.
 - `utils/report.js`: the status screen's position part (`printPositionStatus`) and console colors.
@@ -50,14 +50,14 @@ Never run it (or `emergency-close.js`) from an agent session.
 - `utils/hedge.js`: detect and fix imbalanced exposure (every cycle, first one at startup; a rejected hedge closes the excess, an unknown outcome never does).
 - `utils/resize.js`: after a ±`risk.resizeMovePercent` price move, both legs back to 95% of half the equity and the isolated margin to 1x.
   Stateless: each step reads the account, so an interrupted resize is finished next cycle. Entry prices become break-even prices.
+- `utils/balance.js`: free USDC per side; `balanceAccounts` moves it back to 50/50 (`hyperliquid.transferUsdc`) and checks that it arrived.
 - `utils/state.js`: persistent state (`BOT_STATE_FILE`, default `./bot-state.json`; Docker uses `./data/`; paper is always
   `./data-paper/`), including a
   `pendingIntent` written before every trade so a crash mid-trade is reconciled on restart.
 - `utils/risk.js`: config accessors (fees, fill ratio, mismatch limits, managed symbols, order size limits).
 - `utils/paper-exchange.js`: `PaperConnector extends HyperliquidConnector` for `PAPER_TRADING=1`. Signed requests
   (`fetchJsonWithTimeout(exchangeUrl)`) are answered by a simulated account (exchange-style order checks, book-walk
-  IOC fills, fees, isolated margin + liquidation, hourly funding replayed after outages, a simulated human who makes
-  the transfer asked in `rebalance-status.json`, applied atomically after a 1 h operator response delay); user info queries are served from its ledger,
+  IOC fills, fees, isolated margin + liquidation, hourly funding replayed after outages, PERP<->SPOT transfers); user info queries are served from its ledger,
   anything else is live public data. Header documents every mechanic and assumption.
 - Market data: `funding.js` (current + 7d history), `volume.js` (`dayNtlVlm`, already USD), `spread.js` (bid-ask and PERP-SPOT basis).
 
@@ -66,7 +66,7 @@ Never run it (or `emergency-close.js`) from an agent session.
 ```
 Startup: load state → first cycle
 Every cycle: reconcile pendingIntent → verify position on-chain → repair an imbalance (then no decision this cycle)
-             → resize the pair if the price moved it by ±25% (asks for a PERP<->SPOT transfer when the free USDC is on the wrong side)
+             → resize the pair if the price moved it by ±25% (moves USDC between PERP and SPOT when the free USDC is on the wrong side)
 
 Hourly cycle, holding position A:
   signal A = A's 7d average funding (even if A no longer passes the filters)
@@ -76,8 +76,8 @@ Hourly cycle, holding position A:
   hold     otherwise
   Acting requires age >= minHoldTimeDays, unless A's 7d average is negative.
 
-Before any open: free USDC split outside 50/50 ± bot.maxBalanceImbalancePercent/2 → ON HOLD (no trade, no exposure),
-  ACTION_REQUIRED banner + <state dir>/rebalance-status.json; displayStatus re-checks every 2 min and resumes.
+Before any open: free USDC more than 2% off 50/50 (MAX_BALANCE_IMBALANCE_PERCENT) → move the difference. If that fails:
+  ON HOLD (opens nothing, keeps a held pair), ACTION REQUIRED in the log; displayStatus reruns the cycle every 2 min.
 
 Hourly cycle, flat:
   filters: bid-ask spread of a capitalPerLeg order <= 0.15%, PERP-SPOT basis <= 0.5%, 7d avg funding >= 5% APY,
@@ -132,16 +132,15 @@ cost = 2 × (perp fee + spot fee) + candidate perp + spot spread      (close-onl
 | `trading.maxSlippagePercent` | 5 (percent) |
 | `trading.takerFeeRate` / `spotTakerFeeRate` | 0.00045 / 0.0007 per leg, used by `switchEdge` and fee fallback |
 | `bot.minHoldTimeDays` / `bot.switchHorizonDays` | 30 / 8 (see above) |
-| `bot.maxBalanceImbalancePercent` | 10: hold for a manual transfer when \|PERP − SPOT\| > 10% of free USDC (derivation in `notes.rebalance`) |
-| `paper.*` | paper account start USDC per side, simulated transfer delay (paper only) |
+| `paper.*` | paper account start USDC per side (paper only) |
 | `thresholds.*` | entry filters: bid-ask spread at the order's size, basis, minimum funding APY |
 | `risk.*` | fill ratio, hedge mismatch limits, `resizeMovePercent` (25; 15 replays alike, 35 is worse for PURR), optional `managedSpotSymbols` |
 | `rateLimit.*` | concurrency and batch delay for market-data fetches only |
 
 `hyperliquid.env` (gitignored/dockerignored, read by the connector unless a wallet is passed explicitly): `wallet_address`,
-`private_key` (API wallet key: can trade, cannot transfer), `is_vault`. With `is_vault=true` the account is a
-sub-account/vault: info queries use `wallet_address`, and every signed action (orders, leverage) must carry it as
-`vaultAddress`, or the API key trades its master account. `connector.vaultAddress` is the single default for that.
+`private_key` (API wallet key: can trade and move USDC between the account's PERP and SPOT, never withdraw), `is_vault`. With `is_vault=true` the account is a
+sub-account/vault: info queries use `wallet_address`, and every signed action (orders, leverage, margin) must carry it as
+`vaultAddress`, or the API key trades its master account; the transfer names it in `fromSubAccount` instead. `connector.vaultAddress` is the single default for that.
 
 ## Hyperliquid API Notes
 
@@ -155,7 +154,9 @@ sub-account/vault: info queries use `wallet_address`, and every signed action (o
 - `userFunding` and `fundingHistory` return at most 500 rows (≈20 days of one position): page with
   `startTime = last.time + 1` (`getUserFundingHistory`). `candleSnapshot` returns at most 5000 candles.
 - `clearinghouseState` `marginUsed` of an isolated position includes its unrealized PnL (checked live 2026-12-25).
-- An API (agent) wallet cannot `usdClassTransfer`: PERP↔SPOT moves need the account's own key (see Development Guidelines).
+- An API (agent) wallet cannot `usdClassTransfer` or `sendAsset`, but can `agentSendAsset`: PERP↔SPOT USDC of one account, free, signed as an L1 action
+  **without** `vaultAddress`, `destination` = the account, `fromSubAccount` = the account if it is a sub-account, else "", `nonce` also in the
+  action. Checked live 2026-12-25 on the sub-account, both directions.
 
 ## Development Guidelines
 
@@ -163,8 +164,8 @@ sub-account/vault: info queries use `wallet_address`, and every signed action (o
   Paper trading exists only as a swapped connector (`PAPER_TRADING=1` → `PaperConnector`), so the paper bot runs the
   exact live code; keep it that way (no `if (paper)` in bot/trade/hedge logic beyond the connector choice and banners).
   Analysis-only functions (e.g. `analyzeHedgeNeeds`) are fine.
-- **PERP↔SPOT transfers are manual** (the API key cannot transfer; the user will never put the wallet key in a file).
-  Never automate them; the bot holds and asks (`rebalance-status.json`).
+- **PERP↔SPOT transfers are automatic, with the API wallet key only** (user's decision, 2026-12-25). Never ask for, store or use the
+  wallet's own (EVM) private key; anything that would need it stays manual.
 - Validate market data before use: bid, ask and mid present with mid > 0, and results `Number.isFinite`. Missing volume
   or funding is `null`, so the pair is rejected, never counted as 0.
 - Tables reserve a sign column: `n >= 0 ? ' ' + n.toFixed(d) : n.toFixed(d)`.

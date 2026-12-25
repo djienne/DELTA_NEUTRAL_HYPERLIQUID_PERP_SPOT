@@ -668,20 +668,38 @@ class HyperliquidConnector {
   }
 
   // The signed /exchange body. A sub-account/vault must be named in every action, or the API key acts on its master.
-  async signedPayload(action, nonce) {
-    const payload = { action, nonce, signature: await this.signAction(action, nonce, this.vaultAddress) };
-    if (this.vaultAddress) payload.vaultAddress = this.normalizeVaultAddress(this.vaultAddress);
+  async signedPayload(action, nonce, vaultAddress = this.vaultAddress) {
+    const payload = { action, nonce, signature: await this.signAction(action, nonce, vaultAddress) };
+    if (vaultAddress) payload.vaultAddress = this.normalizeVaultAddress(vaultAddress);
     return payload;
   }
 
   // The one REST /exchange call. unknownOnTimeout (orders): no definitive reply (timeout, network failure, 5xx,
   // unreadable body) is an UnknownOrderOutcomeError.
-  async postAction(action, nonce, { unknownOnTimeout = false, context = {} } = {}) {
+  async postAction(action, nonce, { unknownOnTimeout = false, context = {}, vaultAddress } = {}) {
     return this.fetchJsonWithTimeout(this.exchangeUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(await this.signedPayload(action, nonce))
+      body: JSON.stringify(await this.signedPayload(action, nonce, vaultAddress))
     }, { timeoutMs: this.orderTimeoutMs, unknownOnTimeout, context });
+  }
+
+  /**
+   * Move USDC between this account's own PERP and SPOT balances (free). The API key may sign this transfer and no other: the
+   * exchange requires the destination to be the source account. A sub-account is named in the action, not as vaultAddress.
+   */
+  async transferUsdc(amount, fromPerpToSpot) {
+    const { tokenId } = (await this.getSpotMeta()).tokens.find(t => t.name === 'USDC');
+    const account = this.wallet.toLowerCase(), nonce = this.nextNonce();
+    const [sourceDex, destinationDex] = fromPerpToSpot ? ['', 'spot'] : ['spot', ''];
+    const result = await this.postAction({
+      type: 'agentSendAsset', destination: account, sourceDex, destinationDex, token: `USDC:${tokenId}`,
+      amount: String(Math.floor(amount * 100) / 100), fromSubAccount: this.vaultAddress ? account : '', nonce
+    }, nonce, { vaultAddress: null });
+    if (result?.status !== 'ok') {
+      throw new Error(`Transfer of ${amount.toFixed(2)} USDC from ${fromPerpToSpot ? 'PERP to SPOT' : 'SPOT to PERP'} refused: ` +
+        JSON.stringify(result?.response ?? result));
+    }
   }
 
   /**

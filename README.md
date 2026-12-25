@@ -49,36 +49,15 @@ Real-time display shows: position details, funding info, accumulated earnings, p
 
 ---
 
-## ⚠️ Manual PERP ↔ SPOT Rebalancing
+## PERP ↔ SPOT Balancing
 
-**The bot CANNOT move USDC between PERP and SPOT.** A transfer needs your wallet's own private key, which must never go in a file. The API key in `hyperliquid.env` (More → API) can only trade. You do the transfers yourself in the Hyperliquid UI (for a sub-account: from the master account).
+**The bot moves USDC between the PERP and SPOT sides of its own account by itself.** The API key in `hyperliquid.env` is enough: Hyperliquid lets it sign this one transfer (`agentSendAsset`), and only to the account the money comes from. It can never withdraw or send funds elsewhere. **Never put your wallet's own private key in a file; the bot does not need it.** The transfer is free.
 
-**When the bot needs you.** Each position uses min(PERP, SPOT) × 95%, so an uneven split leaves capital idle. Closing a position moves money: the spot sale returns to SPOT, the perp PnL to PERP. The split shifts by about 0.95 × the price move during the hold, so a move of more than ~10% means the next open (including the reopen of a switch) waits for your transfer. Before opening a position, if the free USDC is outside **50/50 ± 5 points** (`bot.maxBalanceImbalancePercent: 10`, i.e. |PERP − SPOT| > 10% of the total), the bot:
+**When.** Each position uses min(PERP, SPOT) × 95%, so an uneven split leaves capital idle, and a price move shifts money from one side to the other. If the free USDC is more than 2% off 50/50 (and at least 1 USDC has to move), the bot moves the difference:
+- before opening a position, including the reopen of a switch;
+- during a resize after a price move, when one side is short of USDC.
 
-1. **goes ON HOLD**: no trade, no exposure, until the funds arrive. An open position is kept: there, the request means that a resize after a price move needs your transfer (make it within a day or two: until then the short has less margin);
-2. prints an `ACTION REQUIRED` banner in the log every 2 minutes;
-3. writes **`rebalance-status.json`** next to the state file (`data/` with Docker, `data-paper/` for paper, the bot folder for a plain `node bot.js`), the file to check:
-
-```json
-{
-  "rebalanceNeeded": true,
-  "status": "ACTION_REQUIRED",
-  "action": "Transfer 51.36 USDC from PERP to SPOT (Hyperliquid UI, account 0xYourAccount)",
-  "bot": "ON HOLD: no trades, no exposure until the transfer arrives",
-  "direction": "PERP_TO_SPOT",
-  "amountUSDC": 51.36,
-  "perpUSDC": 153.2,
-  "spotUSDC": 50.48,
-  "imbalancePercent": 50.4,
-  "maxImbalancePercent": 10,
-  "since": "2026-09-27T15:25:43.000Z",
-  "updated": "2026-09-27T15:31:43.000Z"
-}
-```
-
-**What to do**: make the transfer written in `action`. Within 2 minutes the bot sees it, logs `Transfer received`, and resumes by itself. `"status": "OK"` means nothing to do. The file is written only when the bot is about to open or resize a position, so an old `updated` is normal while it holds one.
-
-**Why ± 5 points**: an imbalance δ wastes about δ of the capital for a whole holding period H (~25 days), while waiting for you wastes all of it for your response time D. Holding is worth it when δ > D / H: 10% fits a response within ~2.5 days. Answer faster and you can lower it (2% for ~12 h).
+**If a transfer fails**, the bot goes **ON HOLD**: it opens nothing, keeps a held position hedged, prints `ACTION REQUIRED` in the log and retries every 2 minutes. You can also make the transfer in the Hyperliquid UI (for a sub-account: from the master account); the bot then resumes by itself.
 
 ---
 
@@ -99,9 +78,9 @@ Real-time display shows: position details, funding info, accumulated earnings, p
 - Opens positions using 95% of balance
 - Holds at least 30 days (configurable), then **switches only if the expected gain beats the cost**:
   `(candidate 7d avg − held 7d avg) × switchHorizonDays > taker fees on 4 legs + spreads` (≈12 APY-point gap at base fees)
-- **Resizes both legs after a ±25% price move**, back to 95% of the capital with the short's margin at 1x. This keeps a rising price away from the short's liquidation (about +71% for PURR, +90% for HYPE, +98% for BTC). It usually needs one transfer from you (see above)
+- **Resizes both legs after a ±25% price move**, back to 95% of the capital with the short's margin at 1x. This keeps a rising price away from the short's liquidation (about +71% for PURR, +90% for HYPE, +98% for BTC). It moves USDC between PERP and SPOT when needed (see above)
 - Closes a position whose 7d average turned negative when its expected loss over the horizon exceeds the closing cost, even inside the minimum hold
-- Fixes unhedged or mismatched legs at startup and before every decision; if the exchange rejects the hedge, it closes the excess instead (it never moves USDC between PERP and SPOT: see below)
+- Fixes unhedged or mismatched legs at startup and before every decision; if the exchange rejects the hedge, it closes the excess instead
 
 The switch parameters were measured on 2 years of Hyperliquid funding history (a 7d-average gap is worth ≈8 days of funding over the next 14 days) and checked out-of-sample. Re-run `node tests/check-switch-calibration.js` (read-only) every month or so and update `config.json` only if the estimate leaves its plateau.
 
@@ -158,7 +137,7 @@ The paper bot has its own compose file and project (`delta-neutral-paper`), apar
 | Fees | perp 0.045% in USDC, spot 0.07% taken from the received asset | your fee tier |
 | Funding | realized hourly rate × position held at that hour × hourly close price | exchange |
 | Liquidation (1x isolated short, ~+70–97%) | 15-min candle highs, the whole margin is lost | exchange (mark price) |
-| PERP ↔ SPOT transfer | a simulated you: waits 1 h (`paper.transferDelayMinutes`), then moves the requested funds atomically; balances stay unchanged and the bot stays on hold until then | you, in the UI |
+| PERP ↔ SPOT transfer | the simulated balances change at once, no fee | exchange (same request, no fee) |
 
 **Known limitations**:
 - Your own orders don't move the book. Fine at these sizes; each fill walks every level it needs.
@@ -166,17 +145,16 @@ The paper bot has its own compose file and project (`delta-neutral-paper`), apar
 - Funding lands in the isolated margin, not in withdrawable USDC (verified on the live account, 2026-09-27).
 - One point is unverified and assumed: spot buys are checked against the fill price, not the limit price. Orders that a strict limit-price check would reject are counted as `would_reject_strict` in the stats.
 - Fees are the config rates (base tier by default).
-- The simulated operator always answers in exactly 1 h. Pending responses survive restarts.
 
 **Stats** (`python paper_stats.py`):
 - Equity, net PnL and APR.
 - A PnL decomposition: funding, fees, spread and slippage, basis. A books check must be ~0.
 - A per-pair table.
 - Positions opened, switches, close reasons, holding times.
-- Transfers, time in market and time waiting for a transfer.
+- Transfers and time in market.
 - Funding hit rate, max and current drawdown, daily Sharpe.
 
-Raw data in `data-paper/`: `events.jsonl` (fills, funding, transfers, liquidations, equity every 15 min), `paper-ledger.json` (the simulated account), `bot-state.json`, `rebalance-status.json`.
+Raw data in `data-paper/`: `events.jsonl` (fills, funding, transfers, liquidations, equity every 15 min), `paper-ledger.json` (the simulated account), `bot-state.json`.
 
 ---
 
@@ -188,7 +166,7 @@ wallet_address=0x...   # account the bot trades (the sub-account address if is_v
 private_key=0x...      # API wallet key from Hyperliquid (More → API)
 is_vault=false         # true for a sub-account/vault: orders and leverage are signed with vaultAddress
 ```
-For a sub-account, create the API key on the master account. Move USDC between the sub-account's PERP and SPOT from the master in the Hyperliquid UI.
+For a sub-account, create the API key on the master account.
 
 **Bot Config (`config.json`)**:
 - `trading.pairs`: Symbols to trade (BTC, ETH, SOL, etc.)
@@ -198,8 +176,7 @@ For a sub-account, create the API key on the master account. Move USDC between t
 - `trading.takerFeeRate` / `trading.spotTakerFeeRate`: Taker fee per leg (perp 0.045%, spot 0.07% at base tier); used by the switch rule and when fills lack fee data
 - `bot.minHoldTimeDays`: Minimum hold before a switch (config: 30; code default 7)
 - `bot.switchHorizonDays`: Days of a 7d-average funding gap expected to be earned (default: 8, measured)
-- `bot.maxBalanceImbalancePercent`: Hold and ask for a manual transfer when |PERP − SPOT| exceeds this % of the total (default: 10 = 50/50 ± 5 points)
-- `paper.startPerpUSDC` / `paper.startSpotUSDC` / `paper.transferDelayMinutes`: Paper account start and simulated transfer delay (paper only)
+- `paper.startPerpUSDC` / `paper.startSpotUSDC`: Paper account start (paper only)
 - `thresholds.maxSpreadPercent`: Max bid-ask spread for an order of one leg's size (default: 0.15%)
 - `thresholds.minFundingRatePercent`: Min funding APY (default: 5%)
 - `risk.maxHedgeMismatchPercent`: Maximum live size mismatch (default: 2%); differences below the executable order minimum are reported as dust.
@@ -221,7 +198,7 @@ For a sub-account, create the API key on the master account. Move USDC between t
 * ✅ **Error Handling**: Weighted API rate limiter; a failed read is repeated once, a failed cycle is logged and retried
 * ✅ **Docker Support**: Easy containerized deployment
 * ✅ **Paper Trading**: Realistic dry run of the same code on live market data (`paper-bot` container)
-* ✅ **Rebalance Hold**: Pauses and asks for a manual PERP ↔ SPOT transfer when the split drifts past ± 5 points
+* ✅ **Automatic Balancing**: Moves USDC between PERP and SPOT with the API key; holds and retries if a transfer fails
 
 ---
 
@@ -238,7 +215,7 @@ For a sub-account, create the API key on the master account. Move USDC between t
 bot.js (main loop)
   ├─ state.js → bot-state.json (persistence)
   ├─ recovery.js → on-chain check, adoption, pendingIntent reconciliation
-  ├─ balance.js → PERP/SPOT USDC split (hold + rebalance-status.json)
+  ├─ balance.js → PERP/SPOT USDC split, moved back to 50/50
   ├─ opportunity.js → funding + volume + spreads
   ├─ trade.js → parallel PERP+SPOT orders
   ├─ hedge.js → fix unhedged / mismatched legs
@@ -266,6 +243,6 @@ See [CLAUDE.md](CLAUDE.md) for the decision flow, order-execution rules, Hyperli
 - All orders use validated books no older than ten seconds, both since they were received and by exchange time. An exchange clock ahead of the host (Docker/WSL2 clocks lag after sleep) is fine; exchange data older than ten seconds (a halted chain, or a host clock running ahead) blocks orders. Entries refresh both books and recheck spreads, basis, sizes and hedge mismatch. Exit and cleanup orders use fresh prices without entry filters.
 - A position adopted from the chain without a known opening time keeps `openTime: null` for accounting, but its minimum hold counts from `adoptedAt`, so it can still be switched.
 - Close accounting includes all fills and retries. Known fees (the fee paid, read from each order's fills) and config-rate estimates for unknown ones are kept separately. Remaining dust is inventory, not a realized sale. History records `accountingComplete`, nullable `totalPnl`, `closeFills` and `residualInventory`; unavailable PnL is counted separately, not as zero. Existing history is not rewritten. Crash recovery preserves known entry information and labels missing historical costs unknown.
-- Paper equity snapshots include `pendingOperatorTransfer` for time waiting for the operator. Cash-flow statistics remain distinct from the bot's history totals.
+- Paper cash-flow statistics remain distinct from the bot's history totals.
 
 The resize runs hourly, so a price that jumps past the liquidation level within an hour still liquidates the short (PURR once rose 46% within an hour in 2026). Paper liquidation still approximates mark-price events with candle extremes and assumes loss of the whole isolated margin; those stress losses are not a faithful reconstruction of exchange book liquidation. A passing smoke check validates execution/accounting mechanics, not investment returns.
