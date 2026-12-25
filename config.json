@@ -49,16 +49,16 @@
     "notes": "in milliseconds. Applies to market-data fetches only; orders are not throttled by this."
   },
   "thresholds": {
-    "minVolumeUSDC": 75000000,
     "maxSpreadPercent": 0.15,
     "maxPerpSpotSpreadPercent": 0.5,
     "minFundingRatePercent": 5,
-    "notes": "Liquidity thresholds: $75M minimum 24H combined volume, 0.15% maximum bid-ask spread, 0.5% maximum PERP-SPOT spread, 5% minimum funding APY (filters negative and low funding)"
+    "notes": "maxSpreadPercent: 0.15% maximum bid-ask spread for an order of one leg's size, read from the order book. 0.5% maximum PERP-SPOT spread, 5% minimum funding APY (filters negative and low funding)"
   },
   "risk": {
     "minFillRatio": 0.999,
     "maxOpenHedgeMismatchPercent": 2,
     "maxHedgeMismatchPercent": 2,
+    "resizeMovePercent": 25,
     "notes": "Managed spot symbols default to trading.pairs mapped to SPOT symbols. Set managedSpotSymbols only to override that default."
   },
   "notes": {

@@ -22,7 +22,7 @@ const publicFetch = async (url, init) => {
 const paper = new PaperConnector(config, { dir, fetch: publicFetch });
 try {
   await paper.loadMeta();
-  const analysis = await findBestOpportunities(paper, config.trading.pairs, config);
+  const analysis = await findBestOpportunities(paper, config.trading.pairs, config, config.paper.startPerpUSDC);
   assert.ok(analysis.best, 'No eligible entry on current market data; inspect filters before retrying');
   const startEquity = config.paper.startPerpUSDC + config.paper.startSpotUSDC;
   const open = await openDeltaNeutralPosition(paper, analysis.best,

@@ -5,6 +5,7 @@ import { findBestOpportunities } from './utils/opportunity.js';
 import { openDeltaNeutralPosition, closeDeltaNeutralPosition } from './utils/trade.js';
 import { logStatistics, formatMarketTable } from './utils/statistics.js';
 import { autoHedgeAll } from './utils/hedge.js';
+import { resizePosition } from './utils/resize.js';
 import { getCurrentPositionFundingSignal, decide } from './utils/position-decision.js';
 import { PaperConnector } from './utils/paper-exchange.js';
 import { formatPrice } from './utils/positions.js';
@@ -60,6 +61,7 @@ let shutdownRequested = false;
 let rebalanceHold = null;  // { since } while ON HOLD waiting for a manual PERP<->SPOT transfer
 const openFailures = new Map();  // symbol -> times of its failed openings, see canRetryOpen
 let repairPending = false; // a hedge repair of an unbalanced position failed: retried every status tick, not only hourly
+let resizing = false;      // a resize has started and waits for a transfer or a retry (utils/resize.js)
 let lastAnalysis = null;   // the last hourly market scan (findBestOpportunities + time), shown by displayStatus
 
 function timestamp() {
@@ -129,7 +131,7 @@ async function runCycle() {
   try {
     // Step 1: Check existing position
     if (hasPosition(state)) {
-      const position = getCurrentPosition(state);
+      let position = getCurrentPosition(state);
       console.log(`${timestamp()} [1/6] Current Position:`);
       console.log(formatPosition(position));
       console.log();
@@ -166,6 +168,13 @@ async function runCycle() {
         }
         return;
       } else {
+        // Undo what a price move did to the legs' size and the short's margin. If an order fails, the status tick retries.
+        repairPending = true;
+        resizing = await resizePosition(hyperliquid, position, config, { resuming: resizing,
+          save: resized => { position = resized; state = { ...state, position }; saveState(state); } });
+        repairPending = false;
+        if (resizing || rebalanceHold) await checkRebalance(resizing);
+
         // Check if we should close position
         const age = getPositionAge(position);
         const canClose = canClosePosition(position, MIN_HOLD_TIME_MS);
@@ -226,7 +235,7 @@ async function runCycle() {
 
     // No valid opportunities (e.g. all symbols below minFundingRatePercent on 7d average)
     if (!analysis.best) {
-      console.log(`${timestamp()} [4/6] ❌ No valid opportunities found (funding, volume or spread filters). Waiting for next cycle...`);
+      console.log(`${timestamp()} [4/6] ❌ No valid opportunities found (funding, spread or basis filters). Waiting for next cycle...`);
       console.log(`${timestamp()} [6/6] Next check in 1 hour`);
       console.log();
       return;
@@ -289,27 +298,31 @@ async function capitalPerLeg(held) {
 
 /**
  * Check the free PERP/SPOT USDC split. If it is off by more than MAX_BALANCE_IMBALANCE_PERCENT, the bot is ON HOLD
- * (no trade, no exposure) until the user moves USDC by hand. The verdict is written to rebalance-status.json next to
- * the state file, so "is a rebalance needed?" can be answered without reading logs.
+ * (no trade, no exposure; a held position stays and waits to be resized) until the user moves USDC by hand. The verdict is
+ * written to rebalance-status.json next to the state file, so "is a rebalance needed?" can be answered without reading logs.
+ * needed = false withdraws a request (the price came back before the transfer).
  * @returns {Promise<Object>} { balances, onHold }
  */
-async function checkRebalance() {
+async function checkRebalance(needed = true) {
   const balances = await getBalances(hyperliquid);
   const { perpBalance, spotBalance } = balances;
-  const { imbalancePercent, onHold, amount, fromPerpToSpot } = rebalanceNeeded(balances, MAX_BALANCE_IMBALANCE_PERCENT);
+  const { imbalancePercent, onHold: uneven, amount, fromPerpToSpot } = rebalanceNeeded(balances, MAX_BALANCE_IMBALANCE_PERCENT);
+  const onHold = needed && uneven;
   rebalanceHold = onHold ? (rebalanceHold || { since: new Date().toISOString() }) : null;
 
   const action = onHold
     ? `Transfer ${amount.toFixed(2)} USDC from ${fromPerpToSpot ? 'PERP to SPOT' : 'SPOT to PERP'} ` +
       `(Hyperliquid UI, account ${hyperliquid.wallet})`
     : 'none';
+  const waiting = hasPosition(state) ? 'keeps its position, resized when the transfer arrives'
+    : 'ON HOLD: no trades, no exposure until the transfer arrives';
   const statusFile = path.join(path.dirname(getStateFilePath()), 'rebalance-status.json');
   try {
     writeJsonAtomic(statusFile, {
       rebalanceNeeded: onHold,
       status: onHold ? 'ACTION_REQUIRED' : 'OK',
       action,
-      bot: onHold ? 'ON HOLD: no trades, no exposure until the transfer arrives' : 'balanced, trading normally',
+      bot: onHold ? waiting : 'balanced, trading normally',
       direction: onHold ? (fromPerpToSpot ? 'PERP_TO_SPOT' : 'SPOT_TO_PERP') : null,
       amountUSDC: onHold ? Number(amount.toFixed(2)) : 0,
       perpUSDC: Number(perpBalance.toFixed(2)),
@@ -325,9 +338,9 @@ async function checkRebalance() {
 
   if (onHold) {
     console.log('!'.repeat(80));
-    console.log(`${timestamp()} ⚠️  ACTION REQUIRED, bot ON HOLD: ${action}`);
+    console.log(`${timestamp()} ⚠️  ACTION REQUIRED: ${action}`);
     console.log(`   PERP $${perpBalance.toFixed(2)} | SPOT $${spotBalance.toFixed(2)}: split is off by more than ` +
-      `${MAX_BALANCE_IMBALANCE_PERCENT}%. No trades and no exposure until the funds arrive; resumes automatically.`);
+      `${MAX_BALANCE_IMBALANCE_PERCENT}%. Bot ${waiting}; resumes automatically.`);
     console.log('!'.repeat(80));
   }
   return { balances, onHold };
@@ -398,7 +411,7 @@ async function closeAndReopen(currentPosition, reason, newOpportunity) {
   saveState(state);
 
   if (newOpportunity) {
-    const refreshed = await findBestOpportunities(hyperliquid, [newOpportunity.symbol], config);
+    const refreshed = await findBestOpportunities(hyperliquid, [newOpportunity.symbol], config, await capitalPerLeg(null));
     if (refreshed.best) await openPosition(refreshed.best, `after close: ${reason}`);
     else console.log('[Bot] Replacement no longer passes entry filters; remaining flat');
   }

@@ -48,6 +48,8 @@ Never run it (or `emergency-close.js`) from an agent session.
 - `utils/trade.js`: open/close with parallel PERP+SPOT orders, fill verification, cleanup of orphan legs.
 - `utils/positions.js`: on-chain PERP positions / SPOT balances (dust below `MIN_NOTIONAL_USD` = $10 is ignored everywhere).
 - `utils/hedge.js`: detect and fix imbalanced exposure (every cycle, first one at startup; a rejected hedge closes the excess, an unknown outcome never does).
+- `utils/resize.js`: after a ±`risk.resizeMovePercent` price move, both legs back to 95% of half the equity and the isolated margin to 1x.
+  Stateless: each step reads the account, so an interrupted resize is finished next cycle. Entry prices become break-even prices.
 - `utils/state.js`: persistent state (`BOT_STATE_FILE`, default `./bot-state.json`; Docker uses `./data/`; paper is always
   `./data-paper/`), including a
   `pendingIntent` written before every trade so a crash mid-trade is reconciled on restart.
@@ -64,6 +66,7 @@ Never run it (or `emergency-close.js`) from an agent session.
 ```
 Startup: load state → first cycle
 Every cycle: reconcile pendingIntent → verify position on-chain → repair an imbalance (then no decision this cycle)
+             → resize the pair if the price moved it by ±25% (asks for a PERP<->SPOT transfer when the free USDC is on the wrong side)
 
 Hourly cycle, holding position A:
   signal A = A's 7d average funding (even if A no longer passes the filters)
@@ -77,7 +80,7 @@ Before any open: free USDC split outside 50/50 ± bot.maxBalanceImbalancePercent
   ACTION_REQUIRED banner + <state dir>/rebalance-status.json; displayStatus re-checks every 2 min and resumes.
 
 Hourly cycle, flat:
-  filters: bid-ask spread <= 0.15%, PERP-SPOT basis <= 0.5%, 24h volume >= $75M, 7d avg funding >= 5% APY,
+  filters: bid-ask spread of a capitalPerLeg order <= 0.15%, PERP-SPOT basis <= 0.5%, 7d avg funding >= 5% APY,
            minimum order affordable (capitalPerLeg); two failed openings in 24 h skip the pair
   rank by 7d avg funding (ties within 0.01% APY → higher volume) → open best, or stay flat if none pass
 ```
@@ -131,8 +134,8 @@ cost = 2 × (perp fee + spot fee) + candidate perp + spot spread      (close-onl
 | `bot.minHoldTimeDays` / `bot.switchHorizonDays` | 30 / 8 (see above) |
 | `bot.maxBalanceImbalancePercent` | 10: hold for a manual transfer when \|PERP − SPOT\| > 10% of free USDC (derivation in `notes.rebalance`) |
 | `paper.*` | paper account start USDC per side, simulated transfer delay (paper only) |
-| `thresholds.*` | entry filters: volume, bid-ask spread, basis, minimum funding APY |
-| `risk.*` | fill ratio, hedge mismatch limits, optional `managedSpotSymbols` |
+| `thresholds.*` | entry filters: bid-ask spread at the order's size, basis, minimum funding APY |
+| `risk.*` | fill ratio, hedge mismatch limits, `resizeMovePercent` (25; 15 replays alike, 35 is worse for PURR), optional `managedSpotSymbols` |
 | `rateLimit.*` | concurrency and batch delay for market-data fetches only |
 
 `hyperliquid.env` (gitignored/dockerignored, read by the connector unless a wallet is passed explicitly): `wallet_address`,
@@ -151,6 +154,7 @@ sub-account/vault: info queries use `wallet_address`, and every signed action (o
 - Info request weights: 2 for `l2Book`, `allMids` and `clearinghouseState`; 20 for most others.
 - `userFunding` and `fundingHistory` return at most 500 rows (≈20 days of one position): page with
   `startTime = last.time + 1` (`getUserFundingHistory`). `candleSnapshot` returns at most 5000 candles.
+- `clearinghouseState` `marginUsed` of an isolated position includes its unrealized PnL (checked live 2026-12-25).
 - An API (agent) wallet cannot `usdClassTransfer`: PERP↔SPOT moves need the account's own key (see Development Guidelines).
 
 ## Development Guidelines

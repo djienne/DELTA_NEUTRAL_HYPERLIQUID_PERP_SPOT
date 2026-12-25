@@ -17,6 +17,7 @@
  *    Liquidation when equity(P) = margin + szi (P - entry) <= mmr |szi| P, mmr = 1 / (2 maxLeverage)
  *    => liqPx = (side entry - margin / |szi|) / (side - mmr)  (short at 1x: 2 entry / (1 + mmr)). The whole isolated
  *    margin is lost. Checked on 15m candle highs/lows (trade prices; the exchange uses mark: slightly conservative).
+ *    updateIsolatedMargin moves free USDC in or out; like the exchange, it leaves at least notional / leverage in.
  *  - Funding: every hour boundary crossed while a position is open is recorded with the position held AT that hour
  *    (all ledger changes go through mutate()). Payment = -szi x px x rate, rate = realized fundingHistory rate,
  *    px = close of the 1h candle ending at that hour (oracle-price proxy). Credited to the isolated margin, not
@@ -45,27 +46,13 @@ import { getStateFilePath, writeJsonAtomic } from './state.js';
 import { getTakerFees } from './risk.js';
 import { MIN_NOTIONAL_USD } from './positions.js';
 import { spotToPerp } from './symbols.js';
+import { walkBook } from './spread.js';
 
 const HOUR = 3600000;
 const MINUTE = 60000;
 const USDC_DECIMALS = 8;
 
 const truncate = (x, decimals) => Math.floor(x * 10 ** decimals + 1e-9) / 10 ** decimals;
-
-/** IOC taker fill against book levels [[bids], [asks]] ({px, sz} strings) up to limitPx. */
-export function walkBook(levels, isBuy, limitPx, size) {
-  let filled = 0;
-  let notional = 0;
-  for (const level of levels[isBuy ? 1 : 0] || []) {
-    const px = parseFloat(level.px);
-    if (isBuy ? px > limitPx : px < limitPx) break;
-    const take = Math.min(parseFloat(level.sz), size - filled);
-    filled += take;
-    notional += take * px;
-    if (filled >= size - 1e-12) break;
-  }
-  return { filled, avgPx: filled > 0 ? notional / filled : 0 };
-}
 
 /**
  * Apply a signed perp fill to an isolated position {szi, entryPx, margin, leverage} (null = flat).
@@ -376,6 +363,21 @@ export class PaperConnector extends HyperliquidConnector {
       this.mutate(L => { L.leverage[coin] = { type: action.isCross ? 'cross' : 'isolated', value: action.leverage }; });
       this.event({ type: 'leverage', coin, leverage: action.leverage, isCross: action.isCross });
       return { status: 'ok', response: { type: 'default' } };
+    }
+    if (action.type === 'updateIsolatedMargin') {
+      const { coin } = await this.decodeAsset(action.asset);
+      const mark = +(await this.getAllMids())[coin], usd = action.ntli / 1e6;
+      const refused = this.mutate(L => {
+        const p = L.positions[coin];
+        if (!p || !(mark > 0)) return 'No open position.';
+        const left = p.margin + usd + p.szi * (mark - p.entryPx);
+        if (usd > L.perpUSDC || (usd < 0 && left < Math.abs(p.szi) * mark / p.leverage)) return 'Insufficient margin.';
+        p.margin += usd;
+        L.perpUSDC -= usd;
+        return null;
+      });
+      this.event({ type: 'margin', coin, usd, refused });
+      return refused ? { status: 'err', response: refused } : { status: 'ok', response: { type: 'default' } };
     }
     if (action.type !== 'order') {
       return { status: 'err', response: `[Paper] action ${action.type} is not simulated` };

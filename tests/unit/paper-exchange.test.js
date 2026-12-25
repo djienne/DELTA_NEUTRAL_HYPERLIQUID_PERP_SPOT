@@ -3,9 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PaperConnector, walkBook, liquidationPx } from '../../utils/paper-exchange.js';
+import { PaperConnector, liquidationPx } from '../../utils/paper-exchange.js';
+import { walkBook } from '../../utils/spread.js';
+import { resizePosition } from '../../utils/resize.js';
+import { autoHedgeAll } from '../../utils/hedge.js';
 import { openDeltaNeutralPosition, closeDeltaNeutralPosition } from '../../utils/trade.js';
 import { getBalances, rebalanceNeeded } from '../../utils/balance.js';
+import { addIsolatedMargin } from '../../utils/leverage.js';
 
 const HOUR = 3600000;
 const MINUTE = 60000;
@@ -76,6 +80,66 @@ test('real open + close run through the paper exchange: flat afterwards, USDC = 
   const dust = (paper.ledger.spotTokens.UBTC ?? 0) * 100;
   assert.ok(Math.abs(paper.ledger.perpUSDC + paper.ledger.spotUSDC + dust - (1000 - costs)) < 0.01);
   assert.ok(!market.requests.some(r => r.url.includes('/exchange')), 'nothing may reach the real exchange');
+});
+
+// Opens BTC at 100, then moves the market to `price`
+async function heldAfterMove(price) {
+  const { paper, market, dir } = makePaper();
+  const opportunity = { symbol: 'BTC', funding: { fundingRate: 0.0000125 }, avgFundingRate: 0.11 };
+  let position = { ...await openDeltaNeutralPosition(paper, opportunity, { perpBalance: 500, spotBalance: 500 }, config), openTime: Date.now() };
+  market.mids = { BTC: String(price), '@142': String(price) };
+  market.book = { coin: 'BTC', levels: [[{ px: String(price - 0.1), sz: '10' }], [{ px: String(price + 0.1), sz: '10' }]] };
+  const resize = resuming => resizePosition(paper, position, config, { resuming, save: p => { position = p; } });
+  return { paper, dir, resize, position: () => position, equity: () => paper.equity(market.mids).equity };
+}
+
+test('resize: after a 30% move either way the pair is back to full size at 1x margin, still hedged, and its final PnL is exact', async () => {
+  for (const price of [130, 70]) {
+    const held = await heldAfterMove(price), { paper } = held, L = paper.ledger;
+    const before = held.equity();
+    assert.equal(await held.resize(false), true, `${price}: needs the transfer`);
+    const half = (L.perpUSDC - L.spotUSDC) / 2;                      // the transfer rebalance-status.json asks for
+    paper.mutate(l => { l.perpUSDC -= half; l.spotUSDC += half; });
+    assert.equal(await held.resize(true), false, `${price}: done`);
+
+    const { szi, entryPx, margin } = L.positions.BTC, equity = held.equity();
+    const notional = -szi * price, marginNow = margin + szi * (price - entryPx);
+    assert.ok(before - equity > 0 && before - equity < 1, `costs only fees and spread: ${before - equity}`);
+    assert.ok(Math.abs(L.spotTokens.UBTC + szi) < 2e-5, 'hedged within a lot');
+    assert.ok(notional > 0.9 * 0.475 * equity && notional < 1.01 * 0.475 * equity, `${price}: leg ${notional} of ${equity}`);
+    assert.ok(marginNow > 0.8 * notional && marginNow < 1.05 * notional, `${price}: margin ${marginNow} for ${notional}`);
+    assert.ok(liquidationPx(L.positions.BTC, 40) / price > 1.75);
+
+    const close = await closeDeltaNeutralPosition(paper, held.position(), config);
+    assert.equal(close.accountingComplete, true);
+    assert.ok(Math.abs(close.totalPnl - (held.equity() - 1000)) < 0.01, `${price}: PnL ${close.totalPnl} vs equity ${held.equity() - 1000}`);
+  }
+});
+
+test('resize: a 20% move changes nothing; when one leg fails it throws and the hedge repair restores the pair', async () => {
+  const calm = await heldAfterMove(120);
+  assert.equal(await calm.resize(false), false);
+  assert.equal(events(calm.dir).filter(e => e.type === 'fill').length, 2);  // the opening only
+
+  const held = await heldAfterMove(130), send = held.paper.createMarketOrder.bind(held.paper);
+  held.paper.createMarketOrder = async (coin, side, size, options) => options.isSpot && side === 'sell'
+    ? { status: 'ok', response: { data: { statuses: [{ error: 'Rejected' }] } } } : send(coin, side, size, options);
+  await assert.rejects(held.resize(false), /Rejected/);
+  held.paper.createMarketOrder = send;  // a passing rejection: the repair (no margin to re-short) sells the spot excess
+  assert.equal((await autoHedgeAll(held.paper, config, { fallbackToClose: true, maxHedgeMismatchPercent: 2 })).success, true);
+  assert.ok(Math.abs(held.paper.ledger.spotTokens.UBTC + held.paper.ledger.positions.BTC.szi) < 2e-5);
+});
+
+test('isolated margin: signed as the exchange expects; nothing is released below 1x', async () => {
+  const { paper } = makePaper();
+  paper.mutate(L => { L.positions.BTC = { szi: -1, entryPx: 100, margin: 150, leverage: 1 }; });
+  let sent;
+  const post = paper.postAction.bind(paper);
+  paper.postAction = (action, ...rest) => { sent = JSON.stringify(action); return post(action, ...rest); };
+  await assert.rejects(addIsolatedMargin(paper, 'BTC', -51), /Insufficient margin/);
+  await addIsolatedMargin(paper, 'BTC', -50);
+  assert.equal(sent, '{"type":"updateIsolatedMargin","asset":0,"isBuy":true,"ntli":-50000000}');
+  assert.deepEqual([paper.ledger.positions.BTC.margin, paper.ledger.perpUSDC], [100, 550]);
 });
 
 test('spot buy is grossed up for its token fee and nets out held dust: net spot = perp short within half a lot', async () => {

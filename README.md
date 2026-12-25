@@ -55,7 +55,7 @@ Real-time display shows: position details, funding info, accumulated earnings, p
 
 **When the bot needs you.** Each position uses min(PERP, SPOT) × 95%, so an uneven split leaves capital idle. Closing a position moves money: the spot sale returns to SPOT, the perp PnL to PERP. The split shifts by about 0.95 × the price move during the hold, so a move of more than ~10% means the next open (including the reopen of a switch) waits for your transfer. Before opening a position, if the free USDC is outside **50/50 ± 5 points** (`bot.maxBalanceImbalancePercent: 10`, i.e. |PERP − SPOT| > 10% of the total), the bot:
 
-1. **goes ON HOLD**: no trade, no exposure, until the funds arrive (an open position is never affected by this rule);
+1. **goes ON HOLD**: no trade, no exposure, until the funds arrive. An open position is kept: there, the request means that a resize after a price move needs your transfer (make it within a day or two: until then the short has less margin);
 2. prints an `ACTION REQUIRED` banner in the log every 2 minutes;
 3. writes **`rebalance-status.json`** next to the state file (`data/` with Docker, `data-paper/` for paper, the bot folder for a plain `node bot.js`), the file to check:
 
@@ -76,7 +76,7 @@ Real-time display shows: position details, funding info, accumulated earnings, p
 }
 ```
 
-**What to do**: make the transfer written in `action`. Within 2 minutes the bot sees it, logs `Transfer received`, and resumes by itself. `"status": "OK"` means nothing to do. The file is written only when the bot is about to open a position, so an old `updated` is normal while it holds one.
+**What to do**: make the transfer written in `action`. Within 2 minutes the bot sees it, logs `Transfer received`, and resumes by itself. `"status": "OK"` means nothing to do. The file is written only when the bot is about to open or resize a position, so an old `updated` is normal while it holds one.
 
 **Why ± 5 points**: an imbalance δ wastes about δ of the capital for a whole holding period H (~25 days), while waiting for you wastes all of it for your response time D. Holding is worth it when δ > D / H: 10% fits a response within ~2.5 days. Answer faster and you can lower it (2% for ~12 h).
 
@@ -94,11 +94,12 @@ Real-time display shows: position details, funding info, accumulated earnings, p
 
 **The bot automatically**:
 - Ranks pairs by **7-day average funding** (the one-hour rate is too noisy to predict the next weeks)
-- Filters by liquidity ($75M+ volume, tight spreads) and skips pairs whose minimum order is larger than one leg of your account (BTC needs $150 per side)
+- Filters by liquidity (bid-ask spread of an order of your size, read from the order book) and skips pairs whose minimum order is larger than one leg of your account (BTC needs $150 per side)
 - Sets leverage to 1x isolated per-pair before opening
 - Opens positions using 95% of balance
 - Holds at least 30 days (configurable), then **switches only if the expected gain beats the cost**:
   `(candidate 7d avg − held 7d avg) × switchHorizonDays > taker fees on 4 legs + spreads` (≈12 APY-point gap at base fees)
+- **Resizes both legs after a ±25% price move**, back to 95% of the capital with the short's margin at 1x. This keeps a rising price away from the short's liquidation (about +71% for PURR, +90% for HYPE, +98% for BTC). It usually needs one transfer from you (see above)
 - Closes a position whose 7d average turned negative when its expected loss over the horizon exceeds the closing cost, even inside the minimum hold
 - Fixes unhedged or mismatched legs at startup and before every decision; if the exchange rejects the hedge, it closes the excess instead (it never moves USDC between PERP and SPOT: see below)
 
@@ -199,9 +200,10 @@ For a sub-account, create the API key on the master account. Move USDC between t
 - `bot.switchHorizonDays`: Days of a 7d-average funding gap expected to be earned (default: 8, measured)
 - `bot.maxBalanceImbalancePercent`: Hold and ask for a manual transfer when |PERP − SPOT| exceeds this % of the total (default: 10 = 50/50 ± 5 points)
 - `paper.startPerpUSDC` / `paper.startSpotUSDC` / `paper.transferDelayMinutes`: Paper account start and simulated transfer delay (paper only)
-- `thresholds.minVolumeUSDC`: Min 24h volume (default: $75M)
+- `thresholds.maxSpreadPercent`: Max bid-ask spread for an order of one leg's size (default: 0.15%)
 - `thresholds.minFundingRatePercent`: Min funding APY (default: 5%)
 - `risk.maxHedgeMismatchPercent`: Maximum live size mismatch (default: 2%); differences below the executable order minimum are reported as dust.
+- `risk.resizeMovePercent`: Price move after which both legs and the margin are resized (default: 25)
 - `risk.minFillRatio`: Minimum fill ratio required before an order is treated as complete
 
 ---
@@ -213,7 +215,7 @@ For a sub-account, create the API key on the master account. Move USDC between t
 * ✅ **State Persistence**: Recovers positions after restart
 * ✅ **Auto-fixing**: Repairs imbalanced positions, retrying every 2 minutes
 * ✅ **Cost-Aware Switching**: Switches or closes only when the expected funding gain beats fees + spread
-* ✅ **Quality Filters**: Volume, spreads, funding thresholds
+* ✅ **Quality Filters**: Spread at your order size, basis, funding thresholds
 * ✅ **Real-time Monitoring**: Status updates every 2 minutes
 * ✅ **Funding History**: Tracks accumulated earnings
 * ✅ **Error Handling**: Weighted API rate limiter; a failed read is repeated once, a failed cycle is logged and retried
@@ -240,6 +242,7 @@ bot.js (main loop)
   ├─ opportunity.js → funding + volume + spreads
   ├─ trade.js → parallel PERP+SPOT orders
   ├─ hedge.js → fix unhedged / mismatched legs
+  ├─ resize.js → legs and margin back to full size after a price move
   └─ report.js → status screen (position part)
 ```
 
@@ -265,4 +268,4 @@ See [CLAUDE.md](CLAUDE.md) for the decision flow, order-execution rules, Hyperli
 - Close accounting includes all fills and retries. Known fees (the fee paid, read from each order's fills) and config-rate estimates for unknown ones are kept separately. Remaining dust is inventory, not a realized sale. History records `accountingComplete`, nullable `totalPnl`, `closeFills` and `residualInventory`; unavailable PnL is counted separately, not as zero. Existing history is not rewritten. Crash recovery preserves known entry information and labels missing historical costs unknown.
 - Paper equity snapshots include `pendingOperatorTransfer` for time waiting for the operator. Cash-flow statistics remain distinct from the bot's history totals.
 
-Liquidation-distance protection is not implemented. Paper liquidation still approximates mark-price events with candle extremes and assumes loss of the whole isolated margin; those stress losses are not a faithful reconstruction of exchange book liquidation. A passing smoke check validates execution/accounting mechanics, not investment returns.
+The resize runs hourly, so a price that jumps past the liquidation level within an hour still liquidates the short (PURR once rose 46% within an hour in 2026). Paper liquidation still approximates mark-price events with candle extremes and assumes loss of the whole isolated margin; those stress losses are not a faithful reconstruction of exchange book liquidation. A passing smoke check validates execution/accounting mechanics, not investment returns.

@@ -1,5 +1,5 @@
 /**
- * Opportunity selection: market data -> entry filters (bid-ask spread, PERP-SPOT basis, 24h volume, 7-day average
+ * Opportunity selection: market data -> entry filters (bid-ask spread at the order's size, PERP-SPOT basis, 7-day average
  * funding, affordable minimum order) -> ranking by 7-day average funding.
  */
 import { perpToSpot } from './symbols.js';
@@ -8,11 +8,11 @@ import { get24HourVolumes } from './volume.js';
 import { getFundingRatesWithHistory } from './funding.js';
 import { getMaxBidAskSpreadPercent, getOrderSizeLimits } from './risk.js';
 
-async function getMarketData(hyperliquid, symbols, config) {
+async function getMarketData(hyperliquid, symbols, config, capitalPerLeg) {
   // One metaAndAssetCtxs serves current funding and perp volume; the rest is fetched in parallel
   const metaAndAssetCtxs = await hyperliquid.infoRequest({ type: 'metaAndAssetCtxs' }, 20);
   const [bidAskSpreads, perpSpotSpreads, volumes, fundingRates] = await Promise.all([
-    getBidAskSpreads(hyperliquid, symbols, config),
+    getBidAskSpreads(hyperliquid, symbols, config, capitalPerLeg),
     getPerpSpotSpreads(hyperliquid, symbols),
     get24HourVolumes(hyperliquid, symbols, metaAndAssetCtxs),
     getFundingRatesWithHistory(hyperliquid, symbols, metaAndAssetCtxs)
@@ -26,10 +26,10 @@ async function getMarketData(hyperliquid, symbols, config) {
  * @returns {{opportunities: Object[], rejected: Object<string, Object[]>}} rejected: one list per reason
  */
 export function filterOpportunities(marketData, thresholds, canAfford = () => true) {
-  const { maxPerpSpotSpreadPercent = 0.5, minVolumeUSDC = 75000000, minFundingRatePercent = 5 } = thresholds;
+  const { maxPerpSpotSpreadPercent = 0.5, minFundingRatePercent = 5 } = thresholds;
   const maxBidAskSpreadPercent = getMaxBidAskSpreadPercent(thresholds);
   const opportunities = [];
-  const rejected = { bidAskSpread: [], perpSpotSpread: [], volume: [], funding: [], capital: [], missingData: [] };
+  const rejected = { bidAskSpread: [], perpSpotSpread: [], funding: [], capital: [], missingData: [] };
 
   for (const funding of marketData.fundingRates) {
     const { symbol } = funding;
@@ -62,12 +62,6 @@ export function filterOpportunities(marketData, thresholds, canAfford = () => tr
       continue;
     }
 
-    const totalVolumeUSDC = required.perpVolume + required.spotVolume;
-    if (totalVolumeUSDC < minVolumeUSDC) {
-      rejected.volume.push({ symbol, volume: totalVolumeUSDC, threshold: minVolumeUSDC });
-      continue;
-    }
-
     // Decisions use the trailing 7-day average. It predicts the next 14 days far better than the
     // one-hour predicted rate (corr 0.53 vs 0.23 on 2y of data; see tests/check-switch-calibration.js).
     const avgFundingRate = funding.history?.count === 168 ? funding.history.avg?.annualized : null;
@@ -87,7 +81,8 @@ export function filterOpportunities(marketData, thresholds, canAfford = () => tr
     }
 
     opportunities.push({
-      symbol, funding, avgFundingRate, avgFundingPercent, totalVolumeUSDC, maxBidAskSpread, perpSpotSpreadAbs,
+      symbol, funding, avgFundingRate, avgFundingPercent, maxBidAskSpread, perpSpotSpreadAbs,
+      totalVolumeUSDC: required.perpVolume + required.spotVolume,  // ranking tie-break only
       bidAsk: { perpSpreadPercent: required.perpSpread, spotSpreadPercent: required.spotSpread }  // read by switchEdge
     });
   }
@@ -106,7 +101,7 @@ export function rankOpportunities(opportunities) {
 }
 
 const REJECTION_LABELS = {
-  bidAskSpread: 'Bid-Ask Spread', perpSpotSpread: 'PERP-SPOT Spread', volume: 'Volume', funding: 'Funding Rate', capital: 'Minimum Order Size', missingData: 'Missing Data'
+  bidAskSpread: 'Bid-Ask Spread', perpSpotSpread: 'PERP-SPOT Spread', funding: 'Funding Rate', capital: 'Minimum Order Size', missingData: 'Missing Data'
 };
 
 function formatOpportunityReport(rejected, ranked) {
@@ -141,11 +136,12 @@ function formatOpportunityReport(rejected, ranked) {
 
 /**
  * Market scan of `symbols`: filters, ranking, `best` (null if none passes) and the printable report.
- * capitalPerLeg (USD): what one leg of a new position could use. A pair whose minimum order is larger is never `best`,
- * so the bot cannot sit flat on it, or close a good position for one it cannot open.
+ * capitalPerLeg (USD): what one leg of a new position could use; the bid-ask spreads are those of an order of this size.
+ * A pair whose minimum order is larger is never `best`, so the bot cannot sit flat on it, or close a good position for one
+ * it cannot open.
  */
 export async function findBestOpportunities(hyperliquid, symbols, config, capitalPerLeg = Infinity) {
-  const marketData = await getMarketData(hyperliquid, symbols, config);
+  const marketData = await getMarketData(hyperliquid, symbols, config, capitalPerLeg);
   const { opportunities, rejected } = filterOpportunities(marketData, config.thresholds, symbol => {
     const { min, max } = getOrderSizeLimits(config, symbol);
     return Math.min(capitalPerLeg, max) >= min;

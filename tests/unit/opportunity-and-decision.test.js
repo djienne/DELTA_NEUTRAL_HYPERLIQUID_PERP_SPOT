@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { filterOpportunities, rankOpportunities } from '../../utils/opportunity.js';
 import { decide, getCurrentPositionFundingSignal, switchEdge } from '../../utils/position-decision.js';
-import { fetchWithConcurrencyLimit } from '../../utils/spread.js';
+import { fetchWithConcurrencyLimit, getBidAskSpreads } from '../../utils/spread.js';
 
-const THRESHOLDS = { maxSpreadPercent: 0.15, maxPerpSpotSpreadPercent: 0.5, minVolumeUSDC: 75_000_000, minFundingRatePercent: 5 };
+const THRESHOLDS = { maxSpreadPercent: 0.15, maxPerpSpotSpreadPercent: 0.5, minFundingRatePercent: 5 };
 
 function baseMarketData(overrides = {}) {
   return {
@@ -47,7 +47,6 @@ test('filters: the base pair passes on its 7d average; each threshold just cross
   for (const [bucket, overrides] of [
     ['bidAskSpread', { bidAskSpreads: [{ symbol: 'BTC', isSpot: false, spreadPercent: 0.02, mid: 100 }, { symbol: 'UBTC', isSpot: true, spreadPercent: 0.16, mid: 100 }] }],
     ['perpSpotSpread', { perpSpotSpreads: [{ perpSymbol: 'BTC', spreadPercent: -0.51, perpMid: 100, spotMid: 100 }] }],
-    ['volume', { volumes: [{ perpSymbol: 'BTC', perpVolUSDC: 37_000_000, spotVolUSDC: 37_000_000 }] }],
     ['funding', { fundingRates: [{ symbol: 'BTC', fundingRate: 0.001, annualizedRate: 0.3, history: { count: 168, avg: { annualized: 0.049 } } }] }]]) {
     assert.equal(filterOpportunities(baseMarketData(overrides), THRESHOLDS).rejected[bucket].length, 1, bucket);
   }
@@ -107,6 +106,16 @@ test('decide: inside the minimum hold only negative funding acts; after it the s
   assert.deepEqual({ action, blockedByHold }, { action: null, blockedByHold: true });
   assert.equal(decide(-0.3, null, false, config).action, 'close');
   assert.equal(decide(0.11, candidate(0.5), true, config).action, 'switch');
+});
+
+test('bid-ask spread is the one an order of the leg size pays; a book thinner than the order rejects the pair', async () => {
+  const levels = [[{ px: '99.9', sz: '1' }, { px: '99', sz: '9' }], [{ px: '100.1', sz: '1' }, { px: '101', sz: '9' }]];
+  const connector = { getAssetId: async () => 1, getCoinForOrderbook: s => s, buildL2BookPayload: coin => ({ coin }), infoRequest: async () => ({ levels }) };
+  const spread = async usd => (await getBidAskSpreads(connector, ['BTC'], {}, usd))[0];
+  assert.ok(Math.abs((await spread(50)).spreadPercent - 0.2) < 1e-9);          // best prices
+  assert.ok(Math.abs((await spread(200)).spreadPercent - 1.1) < 1e-9);         // half at 0.2%, half at 2%
+  assert.ok(Math.abs((await spread(Infinity)).spreadPercent - 0.2) < 1e-9);    // size unknown: best prices
+  assert.match((await spread(2000)).error, /thinner than \$2000/);
 });
 
 test('concurrency helper starts only the configured number of tasks', async () => {

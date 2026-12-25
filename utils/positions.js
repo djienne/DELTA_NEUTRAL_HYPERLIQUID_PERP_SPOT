@@ -88,6 +88,7 @@ export async function getPerpPositions(hyperliquid, user = null, options = {}) {
           sizeRaw: size,
           entryPrice: entryPx,
           positionValue: Math.abs(positionValue),
+          marginUsed: parseFloat(asset.marginUsed),  // isolated: margin + unrealized PnL
           unrealizedPnl: unrealizedPnl
         });
       }
